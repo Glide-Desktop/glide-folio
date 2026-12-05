@@ -93,7 +93,7 @@ pub fn prune(dir: &Path) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > KEEP_UNUSED);
         let name = entry.file_name().to_string_lossy().into_owned();
-        let ours = name.len() >= 16 && name[..16].bytes().all(|b| b.is_ascii_hexdigit()) || name.starts_with('.');
+        let ours = name.as_bytes().get(..16).is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit)) || name.starts_with('.');
         if !old || !ours {
             continue;
         }
@@ -166,6 +166,17 @@ pub fn to_pdf(path: &Path, format: Format) -> Result<PathBuf, OpenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_skips_non_ascii_names() {
+        let dir = std::env::temp_dir().join(format!("glide-folio-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("abcdefabcdefabcé.pdf");
+        std::fs::write(&file, b"x").unwrap();
+        prune(&dir);
+        assert!(file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_cache_key_follows_the_file() {

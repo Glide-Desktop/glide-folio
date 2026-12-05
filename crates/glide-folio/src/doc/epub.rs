@@ -68,7 +68,7 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     let at = tag.find(&format!("{name}="))?;
     let rest = &tag[at + name.len() + 1..];
     let quote = rest.chars().next()?;
-    let rest = &rest[1..];
+    let rest = &rest[quote.len_utf8()..];
     let end = rest.find(quote)?;
     Some(entities(&rest[..end]))
 }
@@ -304,6 +304,12 @@ mod tests {
         assert_eq!(resolve_href("OEBPS/Content/", "../Text/./x.xhtml"), "OEBPS/Text/x.xhtml");
         assert_eq!(resolve_href("", "x.xhtml"), "x.xhtml");
         assert_eq!(resolve_href("OEBPS/", "/root.xhtml"), "root.xhtml");
+    }
+
+    #[test]
+    fn unquoted_non_ascii_attribute_does_not_panic() {
+        assert_eq!(attribute("img alt=éabcé", "alt").as_deref(), Some("abc"));
+        assert_eq!(attribute("a href=\"é.xhtml\"", "href").as_deref(), Some("é.xhtml"));
     }
 
     #[test]

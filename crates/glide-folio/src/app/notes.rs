@@ -343,7 +343,7 @@ impl App {
                 );
                 let failed = t(Key::SaveFailed).to_string();
                 later(
-                    move || std::fs::write(&target, text).is_ok(),
+                    move || crate::store::write_atomic(&target, &text).is_ok(),
                     move |ok| Message::Toast(if ok { done.clone() } else { failed.clone() }),
                 )
             }

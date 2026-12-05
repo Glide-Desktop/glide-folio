@@ -267,6 +267,8 @@ impl App {
             After::Stay => Task::none(),
             After::Quit => {
                 self.remember_doc();
+                // join: a detached save thread dies with the process
+                let _ = store::save_memories_later(self.memories.clone()).join();
                 shell.exit();
                 Task::none()
             }

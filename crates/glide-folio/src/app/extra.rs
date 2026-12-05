@@ -52,8 +52,11 @@ pub enum Form {
     Drop(usize, f32, f32),
     Clear,
     Save,
-    Saved(u64, Result<(), String>, After),
+    Saved(u64, Result<FormSent, String>, After),
 }
+
+/// The values, stamps and notes a form save was started with.
+type FormSent = (std::collections::HashMap<String, String>, Vec<Stamp>, Vec<crate::doc::Note>);
 
 #[derive(Debug, Clone)]
 pub enum Show {
@@ -563,13 +566,19 @@ impl App {
                 if doc.generation != generation {
                     return Task::none();
                 }
-                if result.is_err() {
+                let Ok((values, stamps, notes)) = result else {
                     shell.toast(self.t(Key::SaveFailed));
                     return Task::none();
-                }
+                };
                 if after == After::Stay {
-                    let path = doc.path.clone();
-                    return self.load(path, self.password.clone());
+                    if doc.values == values && doc.stamps == stamps && doc.notes == notes && doc.draft.is_none() {
+                        let path = doc.path.clone();
+                        return self.load(path, self.password.clone());
+                    }
+                    // Edited during the save: keep the edits instead of reloading, and forget what is already on disk.
+                    doc.stamps.retain(|stamp| !stamps.contains(stamp));
+                    doc.saved = notes;
+                    return Task::none();
                 }
                 self.proceed(after, shell)
             }
@@ -603,8 +612,12 @@ impl App {
         let signatures = self.pending_signatures();
         let notes = doc.dirty().then(|| doc.notes.clone());
         let (path, generation) = (doc.path.clone(), doc.generation);
+        let sent = (doc.values.clone(), doc.stamps.clone(), doc.notes.clone());
         later(
-            move || write::fill(&path, &values, &signatures, notes.as_deref(), &path).map_err(|e| format!("{e:?}")),
+            move || {
+                write::fill(&path, &values, &signatures, notes.as_deref(), &path).map_err(|e| format!("{e:?}"))?;
+                Ok(sent)
+            },
             move |result| Message::Form(Form::Saved(generation, result, after.clone())),
         )
     }
