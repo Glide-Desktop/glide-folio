@@ -71,7 +71,7 @@ pub fn run(command: &mut Command, timeout: Duration) -> bool {
 #[must_use]
 pub fn scratch(path: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let name = super::name_of(path);
     path.with_file_name(format!(".{name}.{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 

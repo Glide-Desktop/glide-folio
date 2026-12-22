@@ -8,14 +8,10 @@ use iced::{Alignment, Element, Fill, Length, Padding};
 
 use super::PASSWORD_ID;
 use crate::app::{App, Lib, Message, PropsTab, Screen, Show};
-use crate::doc::OpenError;
+use crate::doc::{OpenError, name_of};
 use crate::i18n::{self, Key};
 use crate::icons::Icon;
 use crate::reader::Doc;
-
-fn name_of(path: &Path) -> String {
-    path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-}
 
 fn frame<'a>(
     app: &'a App, title: String, subtitle: &'a str, body: Element<'a, Message>, foot: &'a str,

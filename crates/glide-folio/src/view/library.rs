@@ -6,6 +6,7 @@ use iced::{Alignment, Element, Fill, Length, Padding};
 
 use super::{SEARCH_ID, SIDEBAR, cover_colors, ink};
 use crate::app::{App, Chip, Lib, Message, Place};
+use crate::doc::{name_of, stem_of};
 use crate::i18n::{self, Key};
 use crate::icons::Icon;
 use crate::store::{self, Entry};
@@ -100,7 +101,7 @@ fn title_of(app: &App) -> String {
         Place::Notes => app.t(Key::WithNotes).into(),
         Place::Favourites => app.t(Key::Favourites).into(),
         Place::Unsigned => app.t(Key::AwaitingSignature).into(),
-        Place::Folder(path) => path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        Place::Folder(path) => name_of(path),
     }
 }
 
@@ -155,14 +156,6 @@ fn when(app: &App, opened: u64) -> String {
     }
 }
 
-fn name_of(entry: &Entry) -> String {
-    entry.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-}
-
-fn stem_of(entry: &Entry) -> String {
-    entry.path.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-}
-
 fn continuing(app: &App) -> Option<Element<'_, Message>> {
     let cards = app.continuing();
     if cards.is_empty() || !matches!(app.place, Place::Recent) || !app.query.is_empty() {
@@ -171,17 +164,17 @@ fn continuing(app: &App) -> Option<Element<'_, Message>> {
     let paint = app.paint;
     let items = cards.into_iter().map(|entry| {
         let memory = app.memory(&entry.path);
-        let (face, ink) = cover_colors(entry.format, &name_of(entry));
+        let (face, ink) = cover_colors(entry.format, &name_of(&entry.path));
         let picture = app.covers.get(&entry.path).cloned().flatten();
         let (line, progress) = meta(app, entry);
         let status = memory.unsigned.then(|| ui::badge(&paint, app.t(Key::NeedsSignature), ui::Severity::Warn));
         let cover = Cover {
             picture,
-            title: stem_of(entry),
+            title: stem_of(&entry.path),
             face,
             ink,
             badge: entry.format.badge(),
-            name: name_of(entry),
+            name: name_of(&entry.path),
             meta: line,
             progress: progress.filter(|_| !memory.unsigned),
         };
@@ -253,16 +246,16 @@ fn grid(app: &App, width: f32) -> Element<'_, Message> {
     let mut rows = Column::new().spacing(24);
     for chunk in shown.chunks(columns) {
         let cells = chunk.iter().map(|entry| {
-            let (face, ink) = cover_colors(entry.format, &name_of(entry));
+            let (face, ink) = cover_colors(entry.format, &name_of(&entry.path));
             let (line, progress) = meta(app, entry);
             let picture = app.covers.get(&entry.path).cloned().flatten();
             let cover = Cover {
                 picture,
-                title: stem_of(entry),
+                title: stem_of(&entry.path),
                 face,
                 ink,
                 badge: entry.format.badge(),
-                name: name_of(entry),
+                name: name_of(&entry.path),
                 meta: line,
                 progress,
             };

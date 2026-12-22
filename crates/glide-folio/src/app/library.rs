@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use glide_sdk::Shell;
+use glide_sdk::chooser::{Ask, Purpose};
 use iced::Task;
 use iced::widget::image::Handle;
 
-use super::{App, Message, Screen, Sessions, Slot, later};
+use super::{App, Message, Screen, Sessions, Slot, choose, later};
 use crate::doc::{FieldKind, Format, OpenError};
 use crate::i18n::Key;
 use crate::reader::Doc;
@@ -106,11 +107,7 @@ impl App {
                 }
             })
             .filter(|entry| {
-                query.is_empty()
-                    || crate::doc::text::fold(
-                        &entry.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    )
-                    .contains(&query)
+                query.is_empty() || crate::doc::text::fold(&crate::doc::name_of(&entry.path)).contains(&query)
             })
             .collect()
     }
@@ -167,42 +164,11 @@ impl App {
                 self.query.clear();
                 Task::none()
             }
-            Lib::OpenDialog => {
-                let ask = glide_sdk::chooser::Ask {
-                    purpose: glide_sdk::chooser::Purpose::Open,
-                    title: self.t(Key::OpenTitle).into(),
-                    accept: self.t(Key::Open).into(),
-                    name: None,
-                    folder: glide_config::home()
-                        .map(|home| home.join("Documents"))
-                        .filter(|p| p.is_dir())
-                        .or_else(glide_config::home),
-                };
-                let receiver = glide_sdk::chooser::spawn(ask);
-                Task::perform(async move { receiver.await.ok() }, |chosen| match chosen {
-                    Some(glide_sdk::chooser::Chosen::Paths(paths)) => Message::Library(Lib::Chosen(paths)),
-                    _ => Message::Ignore,
-                })
-            }
+            Lib::OpenDialog => self.choose_document(),
             Lib::Chosen(paths) => {
                 paths.into_iter().next().map_or_else(Task::none, |path| self.leave(super::After::Open(path), shell))
             }
-            Lib::Watch => {
-                let ask = glide_sdk::chooser::Ask {
-                    purpose: glide_sdk::chooser::Purpose::Folder,
-                    title: self.t(Key::WatchFolder).trim_end_matches('…').into(),
-                    accept: self.t(Key::ChooseFolder).into(),
-                    name: None,
-                    folder: glide_config::home(),
-                };
-                let receiver = glide_sdk::chooser::spawn(ask);
-                Task::perform(async move { receiver.await.ok() }, |chosen| match chosen {
-                    Some(glide_sdk::chooser::Chosen::Paths(paths)) => {
-                        paths.into_iter().next().map_or(Message::Ignore, |p| Message::Library(Lib::Watched(p)))
-                    }
-                    _ => Message::Ignore,
-                })
-            }
+            Lib::Watch => self.choose_folder(),
             Lib::Watched(folder) => {
                 if !self.prefs.folders.contains(&folder) {
                     self.prefs.folders.push(folder.clone());
@@ -225,6 +191,31 @@ impl App {
                 self.rescan()
             }
         }
+    }
+
+    fn choose_document(&self) -> Task<Message> {
+        let ask = Ask {
+            purpose: Purpose::Open,
+            title: self.t(Key::OpenTitle).into(),
+            accept: self.t(Key::Open).into(),
+            name: None,
+            folder: glide_config::home()
+                .map(|home| home.join("Documents"))
+                .filter(|p| p.is_dir())
+                .or_else(glide_config::home),
+        };
+        choose(ask, |path| Message::Library(Lib::Chosen(vec![path])))
+    }
+
+    fn choose_folder(&self) -> Task<Message> {
+        let ask = Ask {
+            purpose: Purpose::Folder,
+            title: self.t(Key::WatchFolder).trim_end_matches('…').into(),
+            accept: self.t(Key::ChooseFolder).into(),
+            name: None,
+            folder: glide_config::home(),
+        };
+        choose(ask, |path| Message::Library(Lib::Watched(path)))
     }
 
     fn password_step(&mut self, lib: Lib) -> Task<Message> {

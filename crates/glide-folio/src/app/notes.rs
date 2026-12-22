@@ -4,12 +4,11 @@ use std::path::PathBuf;
 use glide_sdk::Shell;
 use iced::Task;
 
-use super::{After, App, Message, iso_now, later};
-use crate::doc::text;
+use super::{After, App, Message, iso_now, later, save_dialog};
 use crate::doc::write::{self, WriteError};
-use crate::doc::{Hue, Mark, Note, Rect};
-use crate::i18n::Key;
-use crate::reader::{Selection, Tool};
+use crate::doc::{Hue, Mark, Note, Rect, name_of, stem_of, text};
+use crate::i18n::{Key, fill};
+use crate::reader::Tool;
 
 #[derive(Debug, Clone)]
 pub enum NoteMsg {
@@ -86,11 +85,8 @@ pub fn markdown(name: &str, notes: &[Note], labels: &[String]) -> String {
 }
 
 impl App {
-    #[allow(clippy::too_many_lines)] // One arm per note message; the arms are short and independent
     pub fn note(&mut self, message: NoteMsg, shell: &mut Shell<Message>) -> Task<Message> {
-        let lang = self.lang;
-        let t = move |key: Key| key.text(lang);
-        let author = t(Key::You).to_string();
+        let author = self.t(Key::You);
         let Some(doc) = self.doc.as_mut() else {
             return Task::none();
         };
@@ -101,278 +97,210 @@ impl App {
         };
         if adds && !doc.keeps_notes() {
             doc.tool = None;
-            shell.toast(t(Key::NotesUnsupported));
+            shell.toast(self.t(Key::NotesUnsupported));
             return Task::none();
         }
         match message {
             NoteMsg::Tool(tool) => {
                 doc.tool = tool;
                 doc.selection = None;
-                Task::none()
             }
-            NoteMsg::Hue(hue) => {
-                doc.hue = hue;
-                if let Some(id) = doc.focus {
-                    doc.remember();
-                    if let Some(note) = doc.notes.iter_mut().find(|n| n.id == id) {
-                        note.hue = hue;
-                    }
-                }
-                Task::none()
-            }
-            NoteMsg::Click(page, x, y) => {
-                let pin = 22.0 / doc.zoom().max(0.01);
-                let hit = doc.notes.iter().rev().find(|n| {
-                    n.page == page
-                        && (n.rects.iter().any(|r| r.contains(x, y))
-                            || (n.mark == Mark::Comment
-                                && n.rects
-                                    .first()
-                                    .is_some_and(|r| x >= r.x && x <= r.x + pin && y >= r.y && y <= r.y + pin)))
-                });
-                if let Some(id) = hit.map(|n| n.id) {
-                    doc.focus = Some(id);
-                    doc.selection = None;
-                    return Task::none();
-                }
-                if let Some(tool @ (Tool::Comment | Tool::Text)) = doc.tool {
-                    let mark = if tool == Tool::Comment { Mark::Comment } else { Mark::Text };
-                    let note = Note {
-                        id: doc.fresh_id(),
-                        page,
-                        mark,
-                        hue: doc.hue,
-                        rects: vec![Rect::new(
-                            x,
-                            y,
-                            if mark == Mark::Text { 180.0 } else { 22.0 / doc.zoom().max(0.01) },
-                            if mark == Mark::Text { 20.0 } else { 22.0 / doc.zoom().max(0.01) },
-                        )],
-                        quote: String::new(),
-                        comment: String::new(),
-                        author,
-                        modified: iso_now(),
-                        strokes: Vec::new(),
-                    };
-                    doc.draft = Some((note.id, String::new()));
-                    doc.add_note(note);
-                    return iced::widget::operation::focus(crate::view::DRAFT_ID);
-                }
-                doc.selection = None;
-                doc.focus = None;
-                Task::none()
-            }
-            NoteMsg::Selected(page, words) => {
-                doc.selection = Some(Selection { page, words });
-                doc.focus = None;
-                if let Some(mark) = doc.tool.and_then(Tool::mark)
-                    && let Some(note) = doc.note_from_selection(mark, &author, &iso_now())
-                {
-                    doc.add_note(note);
-                    doc.selection = None;
-                }
-                Task::none()
-            }
+            NoteMsg::Hue(hue) => doc.recolour(hue),
+            NoteMsg::Click(page, x, y) => return self.click_page(page, x, y),
+            NoteMsg::Selected(page, words) => doc.select_words(page, words, author, &iso_now()),
             NoteMsg::Stroke(page, points) => {
                 if doc.tool == Some(Tool::Ink) {
-                    let note = Note {
-                        id: doc.fresh_id(),
-                        page,
-                        mark: Mark::Ink,
-                        hue: doc.hue,
-                        rects: Vec::new(),
-                        quote: String::new(),
-                        comment: String::new(),
-                        author,
-                        modified: iso_now(),
-                        strokes: vec![points],
-                    };
-                    doc.add_note(note);
+                    let blank = doc.blank_note(page, Mark::Ink, author, &iso_now());
+                    doc.add_note(Note { strokes: vec![points], ..blank });
                 }
-                Task::none()
             }
             NoteMsg::Clear => {
                 doc.selection = None;
                 doc.focus = None;
                 doc.hover = None;
-                Task::none()
             }
             NoteMsg::Mark(mark) => {
-                if let Some(note) = doc.note_from_selection(mark, &author, &iso_now()) {
+                if let Some(note) = doc.note_from_selection(mark, author, &iso_now()) {
                     doc.add_note(note);
                 }
                 doc.selection = None;
-                Task::none()
             }
-            NoteMsg::Comment => {
-                let Some(note) = doc.note_from_selection(Mark::Highlight, &author, &iso_now()) else {
-                    return Task::none();
-                };
-                doc.draft = Some((note.id, String::new()));
-                doc.add_note(note);
-                doc.selection = None;
-                iced::widget::operation::focus(crate::view::DRAFT_ID)
-            }
-            NoteMsg::CopySelection => {
-                let Some(selection) = &doc.selection else {
-                    return Task::none();
-                };
-                let quote =
-                    doc.texts.get(&selection.page).map(|t| text::quote(t, &selection.words)).unwrap_or_default();
-                shell.toast(t(Key::Copied));
-                iced::clipboard::write(quote)
-            }
-            NoteMsg::FindSelection => self.find(super::FindMsg::Open),
-            NoteMsg::WebSearch => {
-                if let Some(selection) = &doc.selection
-                    && let Some(text) = doc.texts.get(&selection.page)
-                {
-                    let _ = glide_sdk::system::open(&search_url(&text::quote(text, &selection.words)), crate::APP_ID);
-                }
-                Task::none()
-            }
+            NoteMsg::Comment => return self.comment_selection(),
+            NoteMsg::CopySelection => return self.copy_selection(shell),
+            NoteMsg::FindSelection => return self.find(super::FindMsg::Open),
+            NoteMsg::WebSearch => self.search_web(),
             NoteMsg::Draft(text) => {
                 if let Some((_, draft)) = doc.draft.as_mut() {
                     *draft = text;
                 }
-                Task::none()
             }
-            NoteMsg::DraftSave => {
-                let Some((id, text)) = doc.draft.take() else {
-                    return Task::none();
-                };
-                let edits = doc.notes.iter().find(|n| n.id == id).is_some_and(|n| n.comment != text);
-                let fresh = doc.notes.iter().find(|n| n.id == id).is_some_and(|n| n.comment.is_empty())
-                    && doc.undo.last().is_some_and(|before| !before.iter().any(|n| n.id == id));
-                if edits && !fresh {
-                    doc.remember();
-                }
-                if let Some(note) = doc.notes.iter_mut().find(|n| n.id == id) {
-                    note.comment = text;
-                    note.modified = iso_now();
-                }
-                Task::none()
-            }
-            NoteMsg::DraftCancel => {
-                if let Some((id, _)) = doc.draft.take() {
-                    let empty = doc
-                        .notes
-                        .iter()
-                        .any(|n| n.id == id && n.comment.is_empty() && matches!(n.mark, Mark::Comment | Mark::Text));
-                    if empty {
-                        doc.notes.retain(|n| n.id != id);
-                    }
-                }
-                Task::none()
-            }
+            NoteMsg::DraftSave => doc.save_draft(iso_now()),
+            NoteMsg::DraftCancel => doc.cancel_draft(),
             NoteMsg::Focus(id) => {
                 doc.focus = Some(id);
                 let page = doc.notes.iter().find(|n| n.id == id).map(|n| n.page);
-                page.map_or_else(Task::none, |page| self.read(super::Read::Go(page), shell))
+                return page.map_or_else(Task::none, |page| self.read(super::Read::Go(page), shell));
             }
             NoteMsg::Edit(id) => {
                 let current = doc.notes.iter().find(|n| n.id == id).map(|n| n.comment.clone()).unwrap_or_default();
                 doc.draft = Some((id, current));
-                iced::widget::operation::focus(crate::view::DRAFT_ID)
+                return iced::widget::operation::focus(crate::view::DRAFT_ID);
             }
-            NoteMsg::Remove(id) => {
-                doc.remember();
-                doc.notes.retain(|n| n.id != id);
-                doc.focus = None;
-                doc.draft = None;
-                Task::none()
-            }
+            NoteMsg::Remove(id) => doc.remove_note(id),
             NoteMsg::Undo => {
                 if let Some(previous) = doc.undo.pop() {
                     doc.notes = previous;
                 }
-                Task::none()
             }
-            NoteMsg::Save => self.save_notes(After::Stay, shell),
-            NoteMsg::SaveThen(after) => self.save_notes(after, shell),
-            NoteMsg::Saved(generation, result, after) => {
-                let Some(doc) = self.doc.as_mut().filter(|d| d.generation == generation) else {
-                    return Task::none();
-                };
-                match result {
-                    Ok((sent, written)) => {
-                        if doc.notes == sent && doc.draft.is_none() {
-                            doc.notes.clone_from(&written);
-                            doc.saved = written;
-                            doc.undo.clear();
-                            doc.focus = None;
-                        } else {
-                            doc.saved = sent;
-                        }
-                        self.proceed(after, shell)
-                    }
-                    Err(reason) => {
-                        shell.toast(reason);
-                        Task::none()
-                    }
-                }
-            }
+            NoteMsg::Save => return self.save_notes(After::Stay, shell),
+            NoteMsg::SaveThen(after) => return self.save_notes(after, shell),
+            NoteMsg::Saved(generation, result, after) => return self.notes_saved(generation, result, after, shell),
             NoteMsg::Discard(after) => {
-                if let Some(doc) = self.doc.as_mut() {
-                    doc.notes = doc.saved.clone();
-                }
-                self.proceed(after, shell)
+                doc.notes = doc.saved.clone();
+                return self.proceed(after, shell);
             }
-            NoteMsg::Export => {
-                let stem = doc.path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-                let ask = glide_sdk::chooser::Ask {
-                    purpose: glide_sdk::chooser::Purpose::Save,
-                    title: t(Key::ExportMarkdown).trim_end_matches('…').into(),
-                    accept: t(Key::Save).into(),
-                    name: Some(format!("{stem} — {}.md", t(Key::Notes).to_lowercase())),
-                    folder: doc.path.parent().map(std::path::Path::to_path_buf),
-                };
-                let receiver = glide_sdk::chooser::spawn(ask);
-                Task::perform(async move { receiver.await.ok() }, |chosen| match chosen {
-                    Some(glide_sdk::chooser::Chosen::Paths(paths)) => {
-                        paths.into_iter().next().map_or(Message::Ignore, |p| Message::Note(NoteMsg::Exported(p)))
-                    }
-                    _ => Message::Ignore,
-                })
-            }
-            NoteMsg::Exported(target) => {
-                let text = markdown(&doc.name, &doc.notes, &doc.opened.labels);
-                let done = crate::i18n::fill(
-                    t(Key::SavedCopy),
-                    &[("name", &target.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))],
-                );
-                let failed = t(Key::SaveFailed).to_string();
-                later(
-                    move || crate::store::write_atomic(&target, &text).is_ok(),
-                    move |ok| Message::Toast(if ok { done.clone() } else { failed.clone() }),
-                )
-            }
-            NoteMsg::Bookmark => {
-                let page = doc.page();
-                if !doc.memory.bookmarks.iter().any(|(_, p)| *p == page) {
-                    let name = doc.opened.outline.iter().rfind(|h| h.page.is_some_and(|p| p <= page)).map_or_else(
-                        || crate::i18n::fill(t(Key::BookmarkName), &[("n", &(page + 1).to_string())]),
-                        |h| h.title.clone(),
-                    );
-                    doc.memory.bookmarks.push((name, page));
-                    doc.memory.bookmarks.sort_by_key(|(_, p)| *p);
-                }
-                Task::none()
-            }
+            NoteMsg::Export => return self.choose_export(),
+            NoteMsg::Exported(target) => return self.export_notes(target),
+            NoteMsg::Bookmark => self.add_bookmark(),
             NoteMsg::BookmarkRemove(index) => {
                 if index < doc.memory.bookmarks.len() {
                     doc.memory.bookmarks.remove(index);
                 }
-                Task::none()
             }
             NoteMsg::BookmarkGo(index) => {
                 let page = doc.memory.bookmarks.get(index).map(|(_, p)| *p);
-                page.map_or_else(Task::none, |page| self.read(super::Read::Go(page), shell))
+                return page.map_or_else(Task::none, |page| self.read(super::Read::Go(page), shell));
             }
-            NoteMsg::Commented(on) => {
-                self.commented = on;
+            NoteMsg::Commented(on) => self.commented = on,
+        }
+        Task::none()
+    }
+
+    fn click_page(&mut self, page: usize, x: f32, y: f32) -> Task<Message> {
+        let author = self.t(Key::You);
+        let Some(doc) = self.doc.as_mut() else {
+            return Task::none();
+        };
+        if let Some(id) = doc.note_at(page, x, y) {
+            doc.focus = Some(id);
+            doc.selection = None;
+            return Task::none();
+        }
+        if let Some(tool @ (Tool::Comment | Tool::Text)) = doc.tool {
+            let mark = if tool == Tool::Comment { Mark::Comment } else { Mark::Text };
+            let pin = 22.0 / doc.zoom().max(0.01);
+            let (w, h) = if mark == Mark::Text { (180.0, 20.0) } else { (pin, pin) };
+            let note = Note { rects: vec![Rect::new(x, y, w, h)], ..doc.blank_note(page, mark, author, &iso_now()) };
+            doc.draft = Some((note.id, String::new()));
+            doc.add_note(note);
+            return iced::widget::operation::focus(crate::view::DRAFT_ID);
+        }
+        doc.selection = None;
+        doc.focus = None;
+        Task::none()
+    }
+
+    fn comment_selection(&mut self) -> Task<Message> {
+        let author = self.t(Key::You);
+        let Some(doc) = self.doc.as_mut() else {
+            return Task::none();
+        };
+        let Some(note) = doc.note_from_selection(Mark::Highlight, author, &iso_now()) else {
+            return Task::none();
+        };
+        doc.draft = Some((note.id, String::new()));
+        doc.add_note(note);
+        doc.selection = None;
+        iced::widget::operation::focus(crate::view::DRAFT_ID)
+    }
+
+    fn copy_selection(&self, shell: &mut Shell<Message>) -> Task<Message> {
+        let Some(doc) = self.doc.as_ref() else {
+            return Task::none();
+        };
+        let Some(selection) = &doc.selection else {
+            return Task::none();
+        };
+        let quote = doc.texts.get(&selection.page).map(|t| text::quote(t, &selection.words)).unwrap_or_default();
+        shell.toast(self.t(Key::Copied));
+        iced::clipboard::write(quote)
+    }
+
+    fn search_web(&self) {
+        if let Some(doc) = self.doc.as_ref()
+            && let Some(selection) = &doc.selection
+            && let Some(text) = doc.texts.get(&selection.page)
+        {
+            let _ = glide_sdk::system::open(&search_url(&text::quote(text, &selection.words)), crate::APP_ID);
+        }
+    }
+
+    fn notes_saved(
+        &mut self, generation: u64, result: Result<(Vec<Note>, Vec<Note>), String>, after: After,
+        shell: &mut Shell<Message>,
+    ) -> Task<Message> {
+        let Some(doc) = self.doc.as_mut().filter(|d| d.generation == generation) else {
+            return Task::none();
+        };
+        match result {
+            Ok((sent, written)) => {
+                if doc.notes == sent && doc.draft.is_none() {
+                    doc.notes.clone_from(&written);
+                    doc.saved = written;
+                    doc.undo.clear();
+                    doc.focus = None;
+                } else {
+                    doc.saved = sent;
+                }
+                self.proceed(after, shell)
+            }
+            Err(reason) => {
+                shell.toast(reason);
                 Task::none()
             }
+        }
+    }
+
+    fn choose_export(&self) -> Task<Message> {
+        let Some(doc) = self.doc.as_ref() else {
+            return Task::none();
+        };
+        let stem = stem_of(&doc.path);
+        save_dialog(
+            self.t(Key::ExportMarkdown).trim_end_matches('…'),
+            self.t(Key::Save),
+            format!("{stem} — {}.md", self.t(Key::Notes).to_lowercase()),
+            doc.path.parent().map(std::path::Path::to_path_buf),
+            |path| Message::Note(NoteMsg::Exported(path)),
+        )
+    }
+
+    fn export_notes(&self, target: PathBuf) -> Task<Message> {
+        let Some(doc) = self.doc.as_ref() else {
+            return Task::none();
+        };
+        let text = markdown(&doc.name, &doc.notes, &doc.opened.labels);
+        let done = fill(self.t(Key::SavedCopy), &[("name", &name_of(&target))]);
+        let failed = self.t(Key::SaveFailed).to_string();
+        later(
+            move || crate::store::write_atomic(&target, &text).is_ok(),
+            move |ok| Message::Toast(if ok { done.clone() } else { failed.clone() }),
+        )
+    }
+
+    fn add_bookmark(&mut self) {
+        let lang = self.lang;
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let page = doc.page();
+        if !doc.memory.bookmarks.iter().any(|(_, p)| *p == page) {
+            let name = doc.opened.outline.iter().rfind(|h| h.page.is_some_and(|p| p <= page)).map_or_else(
+                || fill(Key::BookmarkName.text(lang), &[("n", &(page + 1).to_string())]),
+                |h| h.title.clone(),
+            );
+            doc.memory.bookmarks.push((name, page));
+            doc.memory.bookmarks.sort_by_key(|(_, p)| *p);
         }
     }
 

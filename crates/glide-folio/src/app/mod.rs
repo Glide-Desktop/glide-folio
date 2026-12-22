@@ -1,22 +1,34 @@
-mod extra;
+mod find;
+mod form;
+mod keys;
 mod library;
+mod menus;
 mod notes;
+mod ocr;
+mod organize;
 mod reading;
+mod show;
+mod tiles;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use glide_sdk::chooser::{self, Ask, Chosen, Purpose};
 use glide_sdk::window::{Action, Window};
-use glide_sdk::{Item, Lang, Menu, Paint, Shell};
+use glide_sdk::{Lang, Menu, Paint, Shell};
 use iced::widget::image::Handle;
 use iced::{Subscription, Task, keyboard};
 
-pub use self::extra::{Form, Org, PropsTab, Show};
+pub use self::find::FindMsg;
+pub use self::form::Form;
 pub use self::library::{Chip, Lib, Place};
 pub use self::notes::NoteMsg;
-pub use self::reading::{FindMsg, Read};
+pub use self::organize::Org;
+pub use self::reading::Read;
+pub use self::show::{PropsTab, Show};
+use crate::doc::write::civil;
 use crate::doc::{Hue, OpenError};
 use crate::i18n::Key;
 use crate::reader::Doc;
@@ -131,6 +143,21 @@ pub fn later<T: Send + 'static>(
     Task::perform(work(job), move |result| result.map_or(Message::Ignore, &done))
 }
 
+fn choose(ask: Ask, done: impl Fn(PathBuf) -> Message + Send + 'static) -> Task<Message> {
+    let receiver = chooser::spawn(ask);
+    Task::perform(async move { receiver.await.ok() }, move |chosen| match chosen {
+        Some(Chosen::Paths(paths)) => paths.into_iter().next().map_or(Message::Ignore, &done),
+        _ => Message::Ignore,
+    })
+}
+
+fn save_dialog(
+    title: &str, accept: &str, name: String, folder: Option<PathBuf>,
+    done: impl Fn(PathBuf) -> Message + Send + 'static,
+) -> Task<Message> {
+    choose(Ask { purpose: Purpose::Save, title: title.into(), accept: accept.into(), name: Some(name), folder }, done)
+}
+
 #[must_use]
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -138,16 +165,7 @@ pub fn unix_now() -> u64 {
 
 #[must_use]
 pub fn iso_date(unix: u64) -> String {
-    let days = (unix / 86_400) as i64;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = civil((unix / 86_400) as i64);
     format!("{year:04}-{month:02}-{day:02}")
 }
 
@@ -341,221 +359,6 @@ impl App {
             Hue::Red => Key::Red,
             Hue::Purple => Key::Purple,
         })
-    }
-
-    pub fn key(&mut self, event: &keyboard::Event, captured: bool, shell: &mut Shell<Message>) -> Task<Message> {
-        use keyboard::key::Named;
-        if let keyboard::Event::ModifiersChanged(modifiers) = event {
-            self.modifiers = *modifiers;
-            return Task::none();
-        }
-        let keyboard::Event::KeyPressed { key, modifiers, physical_key, .. } = event else {
-            return Task::none();
-        };
-        if !captured
-            && !shell.has_dialog()
-            && let Some(message) = glide_sdk::menu::shortcut(&self.menus(), key, *physical_key, *modifiers)
-        {
-            return self.update(message, shell);
-        }
-        if captured || shell.has_dialog() {
-            if matches!(key, keyboard::Key::Named(Named::Escape)) && self.doc.as_ref().is_some_and(|d| d.find.is_some())
-            {
-                return self.update(Message::Find(FindMsg::Close), shell);
-            }
-            return Task::none();
-        }
-        let reading = self.doc.is_some() && !modifiers.control() && !modifiers.alt() && !modifiers.logo();
-        let mirrored = self.doc.as_ref().is_some_and(|d| d.memory.rtl);
-        let step = |by: i32| Some(Message::Read(Read::Step(by)));
-        let message = match key.as_ref() {
-            keyboard::Key::Named(Named::Escape) => self.escape(),
-            keyboard::Key::Named(Named::PageDown) if reading => Some(Message::Read(Read::Scroll(1))),
-            keyboard::Key::Named(Named::PageUp) if reading => Some(Message::Read(Read::Scroll(-1))),
-            keyboard::Key::Named(Named::ArrowRight) if reading => step(if mirrored { -1 } else { 1 }),
-            keyboard::Key::Named(Named::ArrowLeft) if reading => step(if mirrored { 1 } else { -1 }),
-            keyboard::Key::Named(Named::Space) if self.doc.as_ref().is_some_and(|d| d.present.is_some()) => {
-                Some(Message::Show(Show::Slide(1)))
-            }
-            keyboard::Key::Named(Named::Home) if reading => Some(Message::Read(Read::Go(0))),
-            keyboard::Key::Named(Named::End) if reading => Some(Message::Read(Read::Go(usize::MAX))),
-            keyboard::Key::Named(Named::F3) if self.doc.is_some() => {
-                Some(Message::Find(if modifiers.shift() { FindMsg::Previous } else { FindMsg::Next }))
-            }
-            _ => None,
-        };
-        message.map_or_else(Task::none, |message| self.update(message, shell))
-    }
-
-    fn escape(&self) -> Option<Message> {
-        let doc = self.doc.as_ref()?;
-        if doc.present.is_some() {
-            return Some(Message::Show(Show::Exit));
-        }
-        if doc.bare {
-            return Some(Message::Show(Show::Bare(false)));
-        }
-        if doc.signing.is_some() || doc.placing.is_some() {
-            return Some(Message::Form(Form::SignCancel));
-        }
-        if doc.popover {
-            return Some(Message::Read(Read::Popover(false)));
-        }
-        if doc.find.as_ref().is_some_and(|f| f.open) {
-            return Some(Message::Find(FindMsg::Close));
-        }
-        if doc.organizer.is_some() {
-            return Some(Message::Org(Org::Exit));
-        }
-        if doc.selection.is_some() || doc.focus.is_some() || doc.hover.is_some() {
-            return Some(Message::Note(NoteMsg::Clear));
-        }
-        if doc.tool.is_some() {
-            return Some(Message::Note(NoteMsg::Tool(None)));
-        }
-        if matches!(doc.ocr, crate::reader::Ocr::Running { .. } | crate::reader::Ocr::Starting) {
-            return Some(Message::Show(Show::OcrDismiss));
-        }
-        None
-    }
-
-    #[must_use]
-    #[allow(clippy::too_many_lines)] // The six application menus listed in order; each row is one builder chain
-    pub fn menus(&self) -> Vec<Menu<Message>> {
-        let doc = self.doc.as_ref();
-        let reading = doc.is_some() && matches!(self.screen, Screen::Reading);
-        let editable = doc.is_some_and(Doc::editable);
-        vec![
-            Menu::new(
-                self.t(Key::FileMenu),
-                vec![
-                    Item::action(self.t(Key::OpenFile), Message::Library(Lib::OpenDialog)).shortcut("Ctrl+O"),
-                    Item::action(self.t(Key::Save), Message::Note(NoteMsg::Save))
-                        .shortcut("Ctrl+S")
-                        .enabled(doc.is_some_and(|d| (d.dirty() || d.form_dirty()) && d.editable())),
-                    Item::action(self.t(Key::SaveCopy), Message::Show(Show::SaveCopy))
-                        .shortcut("Ctrl+Shift+S")
-                        .enabled(reading),
-                    Item::action(self.t(Key::Print), Message::Show(Show::Print)).shortcut("Ctrl+P").enabled(reading),
-                    Item::separator(),
-                    Item::action(self.t(Key::Properties), Message::Show(Show::Properties(true)))
-                        .shortcut("Alt+Enter")
-                        .enabled(reading),
-                    Item::action(self.t(Key::ShowInFiles), Message::Show(Show::Reveal)).enabled(reading),
-                    Item::separator(),
-                    Item::action(self.t(Key::BackToLibrary), Message::Read(Read::Library))
-                        .shortcut("Ctrl+W")
-                        .enabled(reading),
-                    Item::action(self.t(Key::Quit), Message::Close).shortcut("Ctrl+Q"),
-                ],
-            ),
-            Menu::new(
-                self.t(Key::EditMenu),
-                vec![
-                    Item::action(self.t(Key::Undo), Message::Note(NoteMsg::Undo))
-                        .shortcut("Ctrl+Z")
-                        .enabled(doc.is_some_and(|d| !d.undo.is_empty())),
-                    Item::separator(),
-                    Item::action(self.t(Key::Copy), Message::Note(NoteMsg::CopySelection))
-                        .shortcut("Ctrl+C")
-                        .enabled(doc.is_some_and(|d| d.selection.is_some())),
-                    Item::action(self.t(Key::Find), Message::Find(FindMsg::Open)).shortcut("Ctrl+F").enabled(reading),
-                    Item::action(self.t(Key::NextMatch), Message::Find(FindMsg::Next)).enabled(reading),
-                    Item::action(self.t(Key::PreviousMatch), Message::Find(FindMsg::Previous)).enabled(reading),
-                ],
-            ),
-            Menu::new(
-                self.t(Key::ViewMenu),
-                vec![
-                    Item::action(self.t(Key::SidePanel), Message::Read(Read::ToggleSide))
-                        .shortcut("F9")
-                        .enabled(reading)
-                        .checked(doc.is_some_and(|d| d.memory.side)),
-                    Item::separator(),
-                    Item::action(self.t(Key::ZoomIn), Message::Read(Read::ZoomBy(1)))
-                        .shortcut("Ctrl+=")
-                        .enabled(reading),
-                    Item::action(self.t(Key::ZoomOut), Message::Read(Read::ZoomBy(-1)))
-                        .shortcut("Ctrl+-")
-                        .enabled(reading),
-                    Item::action(self.t(Key::FitWidth), Message::Read(Read::Zoom(store::Zoom::FitWidth)))
-                        .shortcut("Ctrl+2")
-                        .enabled(reading),
-                    Item::action(self.t(Key::FitHeight), Message::Read(Read::Zoom(store::Zoom::FitHeight)))
-                        .shortcut("Ctrl+3")
-                        .enabled(reading),
-                    Item::action(self.t(Key::FitPage), Message::Read(Read::Zoom(store::Zoom::FitPage)))
-                        .shortcut("Ctrl+0")
-                        .enabled(reading),
-                    Item::action(self.t(Key::ActualSize), Message::Read(Read::Zoom(store::Zoom::Percent(100))))
-                        .shortcut("Ctrl+1")
-                        .enabled(reading),
-                    Item::separator(),
-                    Item::action(self.t(Key::LayoutSingle), Message::Read(Read::Layout(store::Layout::Single)))
-                        .enabled(reading),
-                    Item::action(self.t(Key::LayoutContinuous), Message::Read(Read::Layout(store::Layout::Continuous)))
-                        .enabled(reading),
-                    Item::action(self.t(Key::LayoutSpread), Message::Read(Read::Layout(store::Layout::Spread)))
-                        .enabled(reading),
-                    Item::separator(),
-                    Item::action(self.t(Key::Presentation), Message::Show(Show::Present))
-                        .shortcut("F5")
-                        .enabled(reading),
-                    Item::action(self.t(Key::Fullscreen), Message::Show(Show::Bare(true)))
-                        .shortcut("F11")
-                        .enabled(reading),
-                ],
-            ),
-            Menu::new(
-                self.t(Key::GoMenu),
-                vec![
-                    Item::action(self.t(Key::FirstPage), Message::Read(Read::Go(0))).enabled(reading),
-                    Item::action(self.t(Key::PreviousPage), Message::Read(Read::Step(-1))).enabled(reading),
-                    Item::action(self.t(Key::NextPage), Message::Read(Read::Step(1))).enabled(reading),
-                    Item::action(self.t(Key::LastPage), Message::Read(Read::Go(usize::MAX))).enabled(reading),
-                    Item::separator(),
-                    Item::action(self.t(Key::Back), Message::Read(Read::Back))
-                        .shortcut("Alt+Left")
-                        .enabled(doc.is_some_and(|d| !d.history.is_empty())),
-                    Item::action(self.t(Key::Forward), Message::Read(Read::Forward))
-                        .shortcut("Alt+Right")
-                        .enabled(doc.is_some_and(|d| !d.future.is_empty())),
-                    Item::separator(),
-                    Item::action(self.t(Key::AddBookmark), Message::Note(NoteMsg::Bookmark))
-                        .shortcut("Ctrl+D")
-                        .enabled(reading),
-                ],
-            ),
-            Menu::new(
-                self.t(Key::NotesMenu),
-                vec![
-                    Item::action(
-                        self.t(Key::ToolHighlight),
-                        Message::Note(NoteMsg::Tool(Some(crate::reader::Tool::Highlight))),
-                    )
-                    .enabled(reading),
-                    Item::action(
-                        self.t(Key::ToolUnderline),
-                        Message::Note(NoteMsg::Tool(Some(crate::reader::Tool::Underline))),
-                    )
-                    .enabled(reading),
-                    Item::action(
-                        self.t(Key::ToolComment),
-                        Message::Note(NoteMsg::Tool(Some(crate::reader::Tool::Comment))),
-                    )
-                    .enabled(reading),
-                    Item::separator(),
-                    Item::action(self.t(Key::ExportMarkdown), Message::Note(NoteMsg::Export))
-                        .enabled(doc.is_some_and(|d| !d.notes.is_empty())),
-                    Item::action(self.t(Key::Organise), Message::Org(Org::Start)).enabled(reading && editable),
-                    Item::action(self.t(Key::FillSign), Message::Form(Form::Mode(true))).enabled(reading && editable),
-                ],
-            ),
-            Menu::new(
-                self.t(Key::HelpMenu),
-                vec![Item::action(self.t(Key::Shortcuts), Message::Show(Show::Shortcuts)).shortcut("F1")],
-            ),
-        ]
     }
 
     #[must_use]
