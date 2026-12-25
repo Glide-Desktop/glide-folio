@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "glide-folio"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "glide-bus",
  "glide-config",
