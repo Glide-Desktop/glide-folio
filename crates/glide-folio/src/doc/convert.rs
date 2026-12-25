@@ -93,7 +93,8 @@ pub fn prune(dir: &Path) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > KEEP_UNUSED);
         let name = entry.file_name().to_string_lossy().into_owned();
-        let ours = name.as_bytes().get(..16).is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit)) || name.starts_with('.');
+        let ours =
+            name.as_bytes().get(..16).is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit)) || name.starts_with('.');
         if !old || !ours {
             continue;
         }

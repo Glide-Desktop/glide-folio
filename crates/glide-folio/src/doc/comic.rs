@@ -12,7 +12,7 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
 enum Source {
     Zip(PathBuf, Vec<String>),
     Folder(Vec<PathBuf>),
-    Tiff(Vec<RgbaImage>),
+    Tiff(PathBuf, Vec<(u32, u32)>),
 }
 
 pub struct ImageEngine {
@@ -60,35 +60,47 @@ fn is_image(name: &str) -> bool {
         && !name.split('/').any(|part| part.starts_with('.') || part == "__MACOSX")
 }
 
-fn tiff_pages(path: &Path) -> Result<Vec<RgbaImage>, OpenError> {
+type TiffDecoder = tiff::decoder::Decoder<std::io::BufReader<std::fs::File>>;
+
+fn tiff_decoder(path: &Path) -> Result<TiffDecoder, OpenError> {
     let file = std::fs::File::open(path).map_err(|e| OpenError::Io(e.to_string()))?;
-    let mut decoder = tiff::decoder::Decoder::new(std::io::BufReader::new(file)).map_err(|_| OpenError::Damaged)?;
-    let mut pages = Vec::new();
+    tiff::decoder::Decoder::new(std::io::BufReader::new(file)).map_err(|_| OpenError::Damaged)
+}
+
+fn tiff_sizes(path: &Path) -> Result<Vec<(u32, u32)>, OpenError> {
+    let mut decoder = tiff_decoder(path)?;
+    let mut sizes = Vec::new();
     loop {
-        let (w, h) = decoder.dimensions().map_err(|_| OpenError::Damaged)?;
-        let colour = decoder.colortype().map_err(|_| OpenError::Damaged)?;
-        let data = decoder.read_image().map_err(|_| OpenError::Damaged)?;
-        let pixels: Vec<u8> = match data {
-            tiff::decoder::DecodingResult::U8(bytes) => bytes,
-            tiff::decoder::DecodingResult::U16(words) => words.iter().map(|w| (w >> 8) as u8).collect(),
-            _ => return Err(OpenError::Damaged),
-        };
-        let image = match colour {
-            tiff::ColorType::Gray(_) => {
-                image::GrayImage::from_raw(w, h, pixels).map(|g| image::DynamicImage::ImageLuma8(g).to_rgba8())
-            }
-            tiff::ColorType::RGB(_) => {
-                image::RgbImage::from_raw(w, h, pixels).map(|g| image::DynamicImage::ImageRgb8(g).to_rgba8())
-            }
-            tiff::ColorType::RGBA(_) => RgbaImage::from_raw(w, h, pixels),
-            _ => None,
-        };
-        pages.push(image.ok_or(OpenError::Damaged)?);
+        sizes.push(decoder.dimensions().map_err(|_| OpenError::Damaged)?);
         if !decoder.more_images() || decoder.next_image().is_err() {
             break;
         }
     }
-    Ok(pages)
+    // One page is decoded to refuse a kind of file no page of which could be shown.
+    tiff_page(path, 0).ok_or(OpenError::Damaged)?;
+    Ok(sizes)
+}
+
+fn tiff_page(path: &Path, index: usize) -> Option<RgbaImage> {
+    let mut decoder = tiff_decoder(path).ok()?;
+    decoder.seek_to_image(index).ok()?;
+    let (w, h) = decoder.dimensions().ok()?;
+    let colour = decoder.colortype().ok()?;
+    let pixels: Vec<u8> = match decoder.read_image().ok()? {
+        tiff::decoder::DecodingResult::U8(bytes) => bytes,
+        tiff::decoder::DecodingResult::U16(words) => words.iter().map(|w| (w >> 8) as u8).collect(),
+        _ => return None,
+    };
+    match colour {
+        tiff::ColorType::Gray(_) => {
+            image::GrayImage::from_raw(w, h, pixels).map(|g| image::DynamicImage::ImageLuma8(g).to_rgba8())
+        }
+        tiff::ColorType::RGB(_) => {
+            image::RgbImage::from_raw(w, h, pixels).map(|g| image::DynamicImage::ImageRgb8(g).to_rgba8())
+        }
+        tiff::ColorType::RGBA(_) => RgbaImage::from_raw(w, h, pixels),
+        _ => None,
+    }
 }
 
 fn extract(path: &Path) -> Result<Vec<PathBuf>, OpenError> {
@@ -146,11 +158,12 @@ fn extract(path: &Path) -> Result<Vec<PathBuf>, OpenError> {
 impl ImageEngine {
     pub fn open(path: &Path, format: Format) -> Result<Self, OpenError> {
         let source = if format == Format::Tiff {
-            Source::Tiff(tiff_pages(path)?)
+            Source::Tiff(path.to_path_buf(), tiff_sizes(path)?)
         } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cbz")) {
             let file = std::fs::File::open(path).map_err(|e| OpenError::Io(e.to_string()))?;
             let archive = zip::ZipArchive::new(file).map_err(|_| OpenError::Damaged)?;
-            let mut names: Vec<String> = archive.file_names().filter(|n| is_image(n)).map(str::to_string).collect();
+            let mut names: Vec<String> =
+                archive.file_names().flatten().filter(|n| is_image(n)).map(String::from).collect();
             names.sort_by(|a, b| natural(a, b));
             Source::Zip(path.to_path_buf(), names)
         } else {
@@ -194,7 +207,7 @@ impl ImageEngine {
         match &self.source {
             Source::Zip(_, names) => names.len(),
             Source::Folder(files) => files.len(),
-            Source::Tiff(pages) => pages.len(),
+            Source::Tiff(_, sizes) => sizes.len(),
         }
     }
 
@@ -209,13 +222,13 @@ impl ImageEngine {
                 Some(out)
             }
             Source::Folder(files) => std::fs::read(files.get(index)?).ok(),
-            Source::Tiff(_) => None,
+            Source::Tiff(..) => None,
         }
     }
 
     fn dimensions(&self, index: usize) -> Option<(u32, u32)> {
-        if let Source::Tiff(pages) = &self.source {
-            return pages.get(index).map(RgbaImage::dimensions);
+        if let Source::Tiff(_, sizes) = &self.source {
+            return sizes.get(index).copied();
         }
         let bytes = self.bytes(index)?;
         image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
@@ -227,8 +240,8 @@ impl ImageEngine {
         {
             return Some(image.clone());
         }
-        let image = if let Source::Tiff(pages) = &self.source {
-            pages.get(index)?.clone()
+        let image = if let Source::Tiff(path, _) = &self.source {
+            tiff_page(path, index)?
         } else {
             image::load_from_memory(&self.bytes(index)?).ok()?.to_rgba8()
         };
@@ -300,6 +313,24 @@ mod tests {
         let first = engine.render(0, 2.0).unwrap();
         assert_eq!(first.dimensions(), (40, 60));
         assert_eq!(first.get_pixel(0, 0).0[0], 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_tiff_decodes_the_page_that_is_asked_for() {
+        use tiff::encoder::{TiffEncoder, colortype::Gray8};
+        let dir = std::env::temp_dir().join(format!("glide-folio-tiff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan.tiff");
+        let mut writer = TiffEncoder::new(std::fs::File::create(&path).unwrap()).unwrap();
+        writer.write_image::<Gray8>(4, 6, &[10; 24]).unwrap();
+        writer.write_image::<Gray8>(8, 2, &[200; 16]).unwrap();
+        drop(writer);
+        let mut engine = ImageEngine::open(&path, Format::Tiff).expect("opens");
+        let sizes: Vec<_> = engine.opened().pages.iter().map(|page| (page.w, page.h)).collect();
+        assert_eq!(sizes, [(2.0, 3.0), (4.0, 1.0)]);
+        assert_eq!(engine.render(1, 2.0).unwrap().get_pixel(0, 0).0, [200, 200, 200, 255]);
+        assert_eq!(engine.render(0, 2.0).unwrap().get_pixel(0, 0).0, [10, 10, 10, 255]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -42,6 +42,9 @@ fn store(doc: &mut Document, target: &Path) -> Result<(), WriteError> {
 
 fn write_file(bytes: &[u8], target: &Path) -> Result<(), WriteError> {
     use std::io::Write as _;
+    // Saving through a link must change the file it points to, not replace the link.
+    let real = std::fs::canonicalize(target);
+    let target = real.as_deref().unwrap_or(target);
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     let name = super::name_of(target);
     let partial = dir.join(format!(".{name}.folio-{}", std::process::id()));
@@ -107,5 +110,5 @@ pub(crate) fn civil(days: i64) -> (i64, i64, i64) {
 }
 
 fn reals(values: impl IntoIterator<Item = f32>) -> Object {
-    Object::Array(values.into_iter().map(Object::Real).collect())
+    Object::Array(values.into_iter().map(Object::from).collect())
 }

@@ -325,3 +325,30 @@ fn a_drawn_signature_becomes_a_stamp_with_its_own_appearance() {
     let outside = (100..300).filter(|x| image.get_pixel(*x, 680).0[0] < 200).count();
     assert_eq!(outside, 0, "nothing is drawn below the box");
 }
+
+#[test]
+fn a_field_listed_among_its_own_kids_is_visited_once() {
+    let mut doc = Document::load_mem(&sample(1)).unwrap();
+    let field = doc.new_object_id();
+    doc.objects.insert(
+        field,
+        Object::Dictionary(dictionary! {
+            "T" => Object::string_literal("loop"), "Kids" => vec![Object::Reference(field)],
+        }),
+    );
+    let form = doc.add_object(dictionary! { "Fields" => vec![Object::Reference(field)] });
+    doc.catalog_mut().unwrap().set("AcroForm", form);
+    assert_eq!(named_fields(&doc).1, []);
+}
+
+#[test]
+fn saving_through_a_link_changes_the_file_behind_it() {
+    let real = temp("link", b"old");
+    let link = real.with_file_name("link.pdf");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    write_file(b"new", &link).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read(&real).unwrap(), b"new");
+    std::fs::remove_dir_all(real.parent().unwrap()).unwrap();
+}

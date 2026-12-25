@@ -69,7 +69,12 @@ pub(super) fn named_fields(doc: &Document) -> (Option<ObjectId>, Vec<(ObjectId, 
         .map(|id| (id, String::new()))
         .collect();
     let mut named: Vec<(ObjectId, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     while let Some((id, prefix)) = stack.pop() {
+        // A damaged form may list a field among its own kids.
+        if !seen.insert(id) {
+            continue;
+        }
         let Ok(dict) = doc.get_dictionary(id) else {
             continue;
         };
