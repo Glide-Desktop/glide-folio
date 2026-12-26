@@ -18,6 +18,7 @@ pub enum FindMsg {
     Close,
     Chunk(u64, usize, Vec<(usize, PageText)>),
     Pick(usize),
+    Scrolled(f32, f32),
 }
 
 impl App {
@@ -28,14 +29,18 @@ impl App {
         match message {
             FindMsg::Open => {
                 let find = doc.find.get_or_insert_with(Find::new);
-                find.open = true;
+                let resumed = !std::mem::replace(&mut find.open, true)
+                    && find.query.trim().chars().count() >= 2
+                    && find.scanned < doc.opened.pages.len();
+                let (generation, scanned) = (find.generation, find.scanned);
                 if let Some(selection) = &doc.selection
                     && let Some(text) = doc.texts.get(&selection.page)
                 {
                     find.query = text::quote(text, &selection.words);
                     return Task::batch([self.restart_find(), iced::widget::operation::focus(crate::view::FIND_ID)]);
                 }
-                iced::widget::operation::focus(crate::view::FIND_ID)
+                let more = if resumed { self.continue_find(generation, scanned) } else { Task::none() };
+                Task::batch([more, iced::widget::operation::focus(crate::view::FIND_ID)])
             }
             FindMsg::Query(query) => {
                 doc.find.get_or_insert_with(Find::new).query = query;
@@ -56,6 +61,7 @@ impl App {
             FindMsg::Close => {
                 if let Some(find) = doc.find.as_mut() {
                     find.open = false;
+                    find.generation += 1;
                 }
                 Task::none()
             }
@@ -89,14 +95,27 @@ impl App {
                     return Task::none();
                 };
                 for (page, text) in pages {
-                    find.hits.extend(text::find(page, &text, &find.query, find.whole, find.case));
                     doc.texts.entry(page).or_insert(text);
                 }
+                let fresh = find.hits.is_empty();
+                for page in find.scanned..next {
+                    if let Some(text) = doc.texts.get(&page) {
+                        let hits = text::find(page, text, &find.query, find.whole, find.case);
+                        find.add(page, hits, &doc.opened.outline);
+                    }
+                }
                 find.scanned = next;
-                let first_hit_page = (find.hits.len() == 1).then(|| find.hits[0].page);
+                let first_hit_page = find.hits.first().filter(|_| fresh).map(|hit| hit.page);
                 let more = self.continue_find(generation, next);
                 let jump = first_hit_page.map_or_else(Task::none, |page| self.jump(page, false));
                 Task::batch([more, jump])
+            }
+            FindMsg::Scrolled(offset, tall) => {
+                if let Some(find) = doc.find.as_mut() {
+                    find.scroll = offset;
+                    find.tall = tall;
+                }
+                Task::none()
             }
         }
     }
@@ -110,9 +129,7 @@ impl App {
             return Task::none();
         };
         find.generation += 1;
-        find.hits.clear();
-        find.current = 0;
-        find.scanned = 0;
+        find.clear();
         if find.query.trim().chars().count() < 2 {
             return Task::none();
         }
@@ -120,13 +137,14 @@ impl App {
             for note in &doc.notes {
                 let hay = format!("{} {}", note.quote, note.comment);
                 if text::mentions(&hay, &find.query, find.whole, find.case) {
-                    find.hits.push(text::Hit {
+                    let hit = text::Hit {
                         page: note.page,
                         rects: note.rects.clone(),
                         before: String::new(),
                         matched: hay,
                         after: String::new(),
-                    });
+                    };
+                    find.add(note.page, [hit], &doc.opened.outline);
                 }
             }
             find.scanned = count;
@@ -144,22 +162,17 @@ impl App {
             return Task::none();
         }
         let to = (from + FIND_CHUNK).min(doc.count());
-        let known: Vec<(usize, PageText)> =
-            (from..to).filter_map(|p| doc.texts.get(&p).map(|t| (p, t.clone()))).collect();
+        let unread: Vec<usize> = (from..to).filter(|page| !doc.texts.contains_key(page)).collect();
         let session = doc.index.clone();
         later(
             move || {
-                let mut out = Vec::new();
-                let Ok(mut session) = session.lock() else {
-                    return out;
-                };
-                for page in from..to {
-                    match known.iter().find(|(p, _)| *p == page) {
-                        Some((_, text)) => out.push((page, text.clone())),
-                        None => out.push((page, session.text(page))),
-                    }
+                if unread.is_empty() {
+                    return Vec::new();
                 }
-                out
+                let Ok(mut session) = session.lock() else {
+                    return Vec::new();
+                };
+                unread.into_iter().map(|page| (page, session.text(page))).collect()
             },
             move |pages| Message::Find(FindMsg::Chunk(generation, to, pages)),
         )

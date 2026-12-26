@@ -89,9 +89,11 @@ impl App {
                     && doc.present.take().is_some()
                 {
                     doc.leave_full_screen_mode();
-                    shell.window_action(Action::ToggleFullscreen);
+                    if !doc.bare {
+                        shell.window_action(Action::ToggleFullscreen);
+                    }
                 }
-                self.request_visible()
+                self.return_to_page()
             }
             Show::Bare(on) => self.bare(on, shell),
             Show::Properties(open) => {
@@ -150,7 +152,8 @@ impl App {
             Show::Recover => self.recover(shell),
             Show::Moved => {
                 if let Some(present) = self.doc.as_mut().and_then(|d| d.present.as_mut()) {
-                    present.moved = Instant::now();
+                    self.now = Instant::now();
+                    present.moved = self.now;
                 }
                 Task::none()
             }
@@ -169,8 +172,11 @@ impl App {
         doc.restore.get_or_insert((doc.memory.layout, doc.memory.zoom));
         doc.memory.zoom = Zoom::FitPage;
         doc.memory.layout = Layout::Single;
-        shell.window_action(Action::ToggleFullscreen);
-        self.request_visible()
+        if !doc.bare {
+            shell.window_action(Action::ToggleFullscreen);
+        }
+        self.now = now;
+        Task::batch([self.request_visible(), self.request_thumbs()])
     }
 
     fn pause(&mut self) {
@@ -189,16 +195,19 @@ impl App {
         if let Some(doc) = self.doc.as_mut()
             && doc.bare != on
         {
-            shell.window_action(Action::ToggleFullscreen);
+            if doc.present.is_none() {
+                shell.window_action(Action::ToggleFullscreen);
+            }
             doc.bare = on;
             if on {
                 doc.restore.get_or_insert((doc.memory.layout, doc.memory.zoom));
                 doc.memory.zoom = Zoom::FitPage;
+                doc.memory.layout = Layout::Single;
             } else {
                 doc.leave_full_screen_mode();
             }
         }
-        self.request_visible()
+        self.return_to_page()
     }
 
     fn print(&self, shell: &mut Shell<Message>) -> Task<Message> {

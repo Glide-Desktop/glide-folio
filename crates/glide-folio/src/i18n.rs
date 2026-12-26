@@ -27,7 +27,7 @@ glide_sdk::catalogue! {
     Comics => "Comics", "Комікси";
     Scans => "Scans", "Скани";
     PageShort => "p. {n}", "с. {n}";
-    DropHint => "Open documents from Files or drop them into the window", "Відкривайте документи з Файлів або перетягніть їх у вікно";
+    OpenHint => "Open documents from Files", "Відкривайте документи з Файлів";
     PageOf => "p. {n} of {total}", "с. {n} з {total}";
     Read => "Read", "Прочитано";
     NeverOpened => "Not opened yet", "Не відкривали";

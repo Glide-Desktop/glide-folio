@@ -63,7 +63,7 @@ pub fn serve(input: impl Read, output: impl Write) -> std::io::Result<()> {
         };
         match request {
             Request::Open { path, password } => {
-                let opened = doc::open(&path, password.as_deref());
+                let opened = doc::open_kept(&path, password.as_deref());
                 let reply = opened.as_ref().map(|engine| engine.opened().clone()).map_err(Clone::clone);
                 engine = opened.ok();
                 send(&mut output, &Reply::Opened(Box::new(reply)))?;
@@ -117,7 +117,7 @@ impl Drop for Process {
 
 enum Backend {
     Process(Process),
-    Local(Box<dyn Engine>),
+    Local(Box<dyn Engine + Send>),
 }
 
 pub struct Session {
@@ -162,11 +162,15 @@ fn open_in(process: &mut Process, path: &Path, password: Option<&str>) -> Result
     }
 }
 
-fn spawn() -> Option<Process> {
-    let exe = std::env::current_exe().ok()?;
-    if exe.file_stem().and_then(|s| s.to_str()) != Some(crate::APP_ID) {
-        return None;
+fn renderer(exe: PathBuf) -> Option<PathBuf> {
+    match exe.file_name()?.to_str()?.strip_suffix(" (deleted)") {
+        Some(replaced) => (replaced == crate::APP_ID).then(|| PathBuf::from("/proc/self/exe")),
+        None => (exe.file_stem()?.to_str()? == crate::APP_ID).then_some(exe),
     }
+}
+
+fn spawn() -> Option<Process> {
+    let exe = renderer(std::env::current_exe().ok()?)?;
     let mut child =
         Command::new(exe).arg(FLAG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let input = BufWriter::new(child.stdin.take()?);
@@ -322,6 +326,15 @@ mod tests {
         let Reply::Text(text) = receive(&mut reader).unwrap() else { panic!("no text") };
         assert_eq!(text.plain(), "Workspaces page 2");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_renderer_is_found_after_an_upgrade_replaced_the_binary() {
+        let found = |exe: &str| renderer(PathBuf::from(exe));
+        assert_eq!(found("/usr/bin/glide-folio"), Some(PathBuf::from("/usr/bin/glide-folio")));
+        assert_eq!(found("/usr/bin/glide-folio (deleted)"), Some(PathBuf::from("/proc/self/exe")));
+        assert_eq!(found("/tmp/deps/app-0123"), None);
+        assert_eq!(found("/tmp/deps/app-0123 (deleted)"), None);
     }
 
     #[test]

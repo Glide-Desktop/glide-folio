@@ -9,7 +9,7 @@ use crate::app::{App, Chip, Lib, Message, Place};
 use crate::doc::{name_of, stem_of};
 use crate::i18n::{self, Key};
 use crate::icons::Icon;
-use crate::store::{self, Entry};
+use crate::store::Entry;
 
 const COVER_MIN: f32 = 150.0;
 const GRID_GAP: f32 = 20.0;
@@ -46,13 +46,13 @@ fn sidebar(app: &App) -> Element<'_, Message> {
     )
     .on_press(Message::Window(window::Action::Drag))
     .on_double_click(Message::Window(window::Action::ToggleMaximize));
-    let count = |test: &dyn Fn(&store::Memory) -> bool| {
-        app.entries.iter().filter(|e| app.memories.get(&store::key(&e.path)).is_some_and(test)).count()
-    };
-    let reading = count(&|m| m.page > 0 && m.progress() < 0.98);
-    let noted = count(&|m| m.notes > 0);
-    let liked = count(&|m| m.favourite);
-    let unsigned = count(&|m| m.unsigned);
+    let (mut reading, mut noted, mut liked, mut unsigned) = (0, 0, 0, 0);
+    for memory in app.entries.iter().filter_map(|entry| app.known(&entry.path)) {
+        reading += usize::from(memory.page > 0 && memory.progress() < 0.98);
+        noted += usize::from(memory.notes > 0);
+        liked += usize::from(memory.favourite);
+        unsigned += usize::from(memory.unsigned);
+    }
     let mut nav = column![
         ui::section_title(&paint, app.t(Key::Library), false),
         place_item(app, Icon::Recent, Key::Recent, Place::Recent, 0, false),
@@ -131,7 +131,7 @@ fn header(app: &App) -> Element<'_, Message> {
 }
 
 fn meta(app: &App, entry: &Entry) -> (String, Option<f32>) {
-    let memory = app.memories.get(&store::key(&entry.path));
+    let memory = app.known(&entry.path);
     match memory {
         Some(m) if m.unsigned => (app.t(Key::NeedsSignature).into(), None),
         Some(m) if m.pages > 0 && m.progress() >= 0.98 => (app.t(Key::Read).into(), Some(1.0)),
@@ -221,9 +221,8 @@ fn chips(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn grid(app: &App, width: f32) -> Element<'_, Message> {
+fn grid<'a>(app: &'a App, shown: &[&'a Entry], width: f32) -> Element<'a, Message> {
     let paint = app.paint;
-    let shown = app.shown_entries();
     if shown.is_empty() {
         let (title, body) = if app.entries.is_empty() {
             (Key::EmptyLibrary, Key::EmptyLibraryBody)
@@ -259,7 +258,7 @@ fn grid(app: &App, width: f32) -> Element<'_, Message> {
                 meta: line,
                 progress,
             };
-            let card: Element<'_, Message> = ui::doc_cover(&paint, cover, side, Message::OpenPath(entry.path.clone()));
+            let card: Element<'a, Message> = ui::doc_cover(&paint, cover, side, Message::OpenPath(entry.path.clone()));
             let path = entry.path.clone();
             mouse_area(card).on_right_press(Message::Library(Lib::Favourite(path))).into()
         });
@@ -285,15 +284,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .align_y(Alignment::Center)
             .padding(Padding { top: 20.0, right: 0.0, bottom: 12.0, left: 0.0 }),
     );
-    content = content.push(grid(app, width));
+    let shown = app.shown_entries();
+    content = content.push(grid(app, &shown, width));
     let body =
         scrollable(container(content).padding(Padding { top: SP2, right: 32.0, bottom: SP5, left: 32.0 })).height(Fill);
-    let shown = app.shown_entries().len();
-    let count = i18n::plural(app.lang, shown, Key::DocumentsOne, Key::DocumentsFew, Key::DocumentsMany);
+    let count = i18n::plural(app.lang, shown.len(), Key::DocumentsOne, Key::DocumentsFew, Key::DocumentsMany);
     let status = ui::status_bar(
         &paint,
         vec![ui::text(count, TextStyle::CAP).color(paint.fg_2()).into()],
-        vec![ui::text(app.t(Key::DropHint), TextStyle::CAP).color(paint.fg_2()).into()],
+        vec![ui::text(app.t(Key::OpenHint), TextStyle::CAP).color(paint.fg_2()).into()],
         side_corners(Side::BottomRight, corner),
     );
     let main = ui::pane(paint.view_bg(), side_corners(Side::Right, corner), column![header(app), body, status]);

@@ -73,56 +73,87 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     Some(entities(&rest[..end]))
 }
 
+fn decoded(bytes: &[u8]) -> String {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+    let declared = head.split("?>").next().filter(|head| head.starts_with("<?xml"));
+    let encoding = declared
+        .and_then(|head| attribute(head, "encoding"))
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(bytes).0.into_owned()
+}
+
+fn flush(current: &mut Option<(Kind, String)>, chapter: usize, out: &mut Vec<Block>) {
+    if let Some((kind, text)) = current.take() {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            out.push(Block { kind, text, chapter });
+        }
+    }
+}
+
 #[must_use]
 pub fn blocks(markup: &str, chapter: usize) -> Vec<Block> {
     let mut out = Vec::new();
     let mut current: Option<(Kind, String)> = None;
     let mut skip = 0u32;
+    let mut quotes = 0u32;
+    let mut titled = false;
     let mut rest = markup;
     while let Some(open) = rest.find('<') {
         let chunk = &rest[..open];
-        if skip == 0
-            && let Some((_, text)) = current.as_mut()
-        {
+        let plain = |quotes: u32| if quotes > 0 { Kind::Quote } else { Kind::Para };
+        if skip == 0 && (current.is_some() || !chunk.trim().is_empty()) {
+            let (_, text) = current.get_or_insert_with(|| (plain(quotes), String::new()));
             text.push_str(&entities(chunk));
         }
-        let Some(close) = rest[open..].find('>') else {
+        let tail = &rest[open..];
+        let end = if tail.starts_with("<!--") { tail.find("-->").map(|at| at + 2) } else { tail.find('>') };
+        let Some(close) = end else {
             break;
         };
-        let tag = &rest[open + 1..open + close];
-        rest = &rest[open + close + 1..];
+        let tag = &tail[1..close];
+        rest = &tail[close + 1..];
         let closing = tag.starts_with('/');
         let name: String = tag
             .trim_start_matches('/')
             .chars()
-            .take_while(char::is_ascii_alphanumeric)
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':'))
             .collect::<String>()
             .to_ascii_lowercase();
         let name = name.rsplit(':').next().unwrap_or("").to_string();
         match name.as_str() {
-            "script" | "style" | "head" => {
+            "script" | "style" | "head" | "binary" => {
                 if closing {
                     skip = skip.saturating_sub(1);
                 } else if !tag.ends_with('/') {
                     skip += 1;
                 }
             }
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li" | "blockquote" | "title" | "div" => {
-                if name == "div" && !closing && current.is_some() {
+            "p" if titled => {
+                if let Some((_, text)) = current.as_mut() {
+                    text.push(' ');
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li" | "blockquote" | "title" | "div" | "v"
+            | "subtitle" | "text-author" | "td" | "th" | "dt" | "dd" | "pre" => {
+                let holds = |(kind, text): &(Kind, String)| matches!(kind, Kind::Heading(_)) || text.trim().is_empty();
+                if name == "div" && !closing && current.as_ref().is_some_and(holds) {
                     continue;
                 }
-                if let Some((kind, text)) = current.take() {
-                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !text.is_empty() {
-                        out.push(Block { kind, text, chapter });
-                    }
+                flush(&mut current, chapter, &mut out);
+                match name.as_str() {
+                    "title" => titled = !closing && !tag.ends_with('/'),
+                    "blockquote" if closing => quotes = quotes.saturating_sub(1),
+                    "blockquote" if !tag.ends_with('/') => quotes += 1,
+                    _ => {}
                 }
                 if !closing && name != "div" {
                     let kind = match name.as_str() {
-                        "blockquote" => Kind::Quote,
                         "title" => Kind::Heading(2),
-                        "p" | "li" => Kind::Para,
-                        heading => Kind::Heading(heading[1..].parse().unwrap_or(2)),
+                        "subtitle" => Kind::Heading(4),
+                        heading if heading.starts_with('h') => Kind::Heading(heading[1..].parse().unwrap_or(2)),
+                        _ => plain(quotes),
                     };
                     current = Some((kind, String::new()));
                 }
@@ -135,12 +166,7 @@ pub fn blocks(markup: &str, chapter: usize) -> Vec<Block> {
             _ => {}
         }
     }
-    if let Some((kind, text)) = current {
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !text.is_empty() {
-            out.push(Block { kind, text, chapter });
-        }
-    }
+    flush(&mut current, chapter, &mut out);
     out
 }
 
@@ -209,7 +235,7 @@ impl EpubEngine {
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         let is_fb2 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("fb2"));
         let (mut all, info, chapters) = if is_fb2 {
-            let text = std::fs::read_to_string(path).map_err(|e| OpenError::Io(e.to_string()))?;
+            let text = decoded(&std::fs::read(path).map_err(|e| OpenError::Io(e.to_string()))?);
             let mut all = Vec::new();
             for (index, section) in text.split("<section").skip(1).enumerate() {
                 all.extend(blocks(&format!("<section{section}"), index));
@@ -227,7 +253,8 @@ impl EpubEngine {
             let mut all = Vec::new();
             for (index, name) in order.iter().enumerate() {
                 if let Some(markup) = read_entry(&mut archive, name) {
-                    all.extend(blocks(&markup, index));
+                    let body = markup.find("<body").map_or(markup.as_str(), |at| &markup[at..]);
+                    all.extend(blocks(body, index));
                 }
             }
             (all, info, order.len().max(1))
@@ -326,6 +353,43 @@ mod tests {
                 Block { kind: Kind::Quote, text: "Цитата".into(), chapter: 3 },
             ]
         );
+    }
+
+    #[test]
+    fn text_outside_paragraphs_is_kept_and_titles_stay_whole() {
+        let found = blocks(
+            "<section><title><p>Розділ</p><p>Перший</p></title><!-- <p>ні</p> --><subtitle>***</subtitle><poem><stanza><v>Рядок</v></stanza><text-author>Леся</text-author></poem><blockquote><p>Цитата</p></blockquote><div>Просто</div><div>текст</div><table><tr><td>клітинка</td></tr></table></section><binary id=\"a\">/9j/4AAQ</binary>",
+            0,
+        );
+        let found: Vec<(Kind, &str)> = found.iter().map(|b| (b.kind.clone(), b.text.as_str())).collect();
+        assert_eq!(
+            found,
+            vec![
+                (Kind::Heading(2), "Розділ Перший"),
+                (Kind::Heading(4), "***"),
+                (Kind::Para, "Рядок"),
+                (Kind::Para, "Леся"),
+                (Kind::Quote, "Цитата"),
+                (Kind::Para, "Просто"),
+                (Kind::Para, "текст"),
+                (Kind::Para, "клітинка"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_old_fb2_is_read_in_its_own_encoding_with_its_chapters() {
+        let dir = std::env::temp_dir().join(format!("glide-folio-fb2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.fb2");
+        let text = "<?xml version=\"1.0\" encoding=\"windows-1251\"?><FictionBook><book-title>Книга</book-title><body><section><title><p>Пролог</p></title><p>Їжак</p></section></body></FictionBook>";
+        std::fs::write(&path, encoding_rs::WINDOWS_1251.encode(text).0).unwrap();
+        let engine = EpubEngine::open(&path).expect("opens");
+        let opened = engine.opened();
+        assert_eq!(opened.info.title, "Книга");
+        assert_eq!(opened.outline.iter().map(|h| h.title.as_str()).collect::<Vec<_>>(), ["Пролог"]);
+        assert_eq!(opened.reflow.as_ref().and_then(|b| b.last()).map(|b| b.text.as_str()), Some("Їжак"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

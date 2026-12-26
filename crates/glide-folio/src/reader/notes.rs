@@ -8,6 +8,13 @@ impl Doc {
     }
 
     #[must_use]
+    pub fn drafting(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|(id, text)| self.notes.iter().any(|note| note.id == *id && note.comment != *text))
+    }
+
+    #[must_use]
     pub fn new_notes(&self) -> usize {
         self.notes.iter().filter(|n| !self.saved.iter().any(|s| s.id == n.id)).count()
     }

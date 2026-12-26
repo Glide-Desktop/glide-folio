@@ -26,7 +26,7 @@ pub use self::form::Form;
 pub use self::library::{Chip, Lib, Place};
 pub use self::notes::NoteMsg;
 pub use self::organize::Org;
-pub use self::reading::Read;
+pub use self::reading::{Read, Skip};
 pub use self::show::{PropsTab, Show};
 use crate::doc::write::civil;
 use crate::doc::{Hue, OpenError};
@@ -86,6 +86,7 @@ pub enum Message {
     Copy(String),
     Ignore,
     Tick,
+    Remember,
     Frame(Instant),
     ScaleFactor(f32),
     Library(Lib),
@@ -125,7 +126,6 @@ pub struct App {
     pub saved_memory: Option<(String, Memory)>,
     pub now: Instant,
     pub commented: bool,
-    pub pointer: iced::Point,
 }
 
 pub async fn work<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -204,7 +204,6 @@ impl App {
             saved_memory: None,
             now: Instant::now(),
             commented: false,
-            pointer: iced::Point::ORIGIN,
         }
     }
 
@@ -225,16 +224,16 @@ impl App {
                 iced::clipboard::write(text)
             }
             Message::Ignore => Task::none(),
-            Message::Tick => self.tick(),
+            Message::Tick => {
+                self.expire_chip();
+                Task::none()
+            }
+            Message::Remember => {
+                self.note_doc(false);
+                Task::none()
+            }
             Message::Frame(now) => {
                 self.now = now;
-                let pointer = shell.pointer();
-                if pointer != self.pointer {
-                    self.pointer = pointer;
-                    if let Some(present) = self.doc.as_mut().and_then(|d| d.present.as_mut()) {
-                        present.moved = now;
-                    }
-                }
                 Task::none()
             }
             Message::ScaleFactor(factor) => {
@@ -262,7 +261,7 @@ impl App {
 
     pub fn leave(&mut self, after: After, shell: &mut Shell<Message>) -> Task<Message> {
         if let Some(doc) = &self.doc
-            && (doc.dirty() || doc.form_dirty())
+            && (doc.dirty() || doc.form_dirty() || doc.drafting())
         {
             let mut dialog = glide_sdk::Dialog::new(
                 crate::i18n::fill(self.t(Key::UnsavedTitle), &[("name", &doc.name)]),
@@ -286,7 +285,7 @@ impl App {
             After::Quit => {
                 self.remember_doc();
                 // join: a detached save thread dies with the process
-                let _ = store::save_memories_later(self.memories.clone()).join();
+                let _ = store::save_memories_later(store::trimmed(&self.memories)).join();
                 shell.exit();
                 Task::none()
             }
@@ -304,23 +303,34 @@ impl App {
         self.note_doc(true);
     }
 
-    fn note_doc(&mut self, eager: bool) {
-        let Some(doc) = &self.doc else {
-            return;
-        };
+    fn current_memory(&self) -> Option<(String, Memory)> {
+        let doc = self.doc.as_ref()?;
         let mut memory = doc.lasting_memory();
-        memory.opened = unix_now();
         memory.notes = doc.notes.len();
         memory.unsigned = doc.opened.fields.iter().enumerate().any(|(index, f)| {
             matches!(f.kind, crate::doc::FieldKind::Signature { signed: false, stamped: false, .. })
                 && !doc.stamped(index)
         });
         memory.filled = doc.filled();
-        let key = store::key(&doc.path);
-        let unchanged = self.saved_memory.as_ref().is_some_and(|(known, saved)| {
-            *known == key
-                && if eager { *saved == memory } else { Memory { opened: saved.opened, ..memory.clone() } == *saved }
-        });
+        Some((store::key(&doc.path), memory))
+    }
+
+    fn position_unsaved(&self) -> bool {
+        self.current_memory().is_some_and(|(key, memory)| {
+            self.saved_memory
+                .as_ref()
+                .is_none_or(|(known, saved)| *known != key || Memory { opened: saved.opened, ..memory } != *saved)
+        })
+    }
+
+    fn note_doc(&mut self, eager: bool) {
+        let unsaved = self.position_unsaved();
+        let Some((key, mut memory)) = self.current_memory() else {
+            return;
+        };
+        memory.opened = unix_now();
+        let unchanged =
+            !unsaved && (!eager || self.saved_memory.as_ref().is_some_and(|(_, saved)| saved.opened == memory.opened));
         self.memories.insert(key.clone(), memory.clone());
         if !unchanged {
             self.saved_memory = Some((key, memory));
@@ -328,23 +338,27 @@ impl App {
         }
     }
 
-    fn tick(&mut self) -> Task<Message> {
-        self.now = Instant::now();
+    fn expire_chip(&mut self) {
         if let Some(doc) = self.doc.as_mut()
             && let Some((_, since)) = doc.back_chip
             && since.elapsed() > Duration::from_secs(8)
         {
             doc.back_chip = None;
         }
-        if self.doc.is_some() {
-            self.note_doc(false);
-        }
-        self.pump_covers()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick)];
-        if self.doc.as_ref().is_some_and(|doc| doc.present.is_some()) {
+        let mut subs = vec![iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Window(iced::window::Event::Rescaled(factor)) => Some(Message::ScaleFactor(factor)),
+            _ => None,
+        })];
+        if self.doc.as_ref().is_some_and(|doc| doc.back_chip.is_some()) {
+            subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick));
+        }
+        if self.position_unsaved() {
+            subs.push(iced::time::every(Duration::from_secs(10)).map(|_| Message::Remember));
+        }
+        if self.doc.as_ref().and_then(|doc| doc.present.as_ref()).is_some_and(|present| present.chrome(self.now)) {
             subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::Frame(Instant::now())));
         }
         Subscription::batch(subs)
@@ -407,7 +421,7 @@ impl glide_sdk::App for App {
 
     fn window_changed(&mut self, shell: &mut Shell<Message>) -> Task<Message> {
         self.window = *shell.window();
-        if self.fit_viewport() { Task::batch([self.request_visible(), self.request_thumbs()]) } else { Task::none() }
+        self.fit_viewport()
     }
 
     fn key(&mut self, event: &keyboard::Event, captured: bool, shell: &mut Shell<Message>) -> Task<Message> {

@@ -9,7 +9,8 @@ use crate::app::{App, FindMsg, Form, Message, NoteMsg, Read};
 use crate::doc::{FieldKind, Mark};
 use crate::i18n::{self, Key};
 use crate::icons::Icon;
-use crate::reader::Doc;
+use crate::reader::layout::THUMB_GAP;
+use crate::reader::{Doc, HIT_GAP, HIT_ROW, chapter};
 use crate::store::Tab;
 
 fn top(app: &App) -> Element<'_, Message> {
@@ -46,8 +47,14 @@ fn tabs<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
 fn thumbs<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
     let current = doc.page();
     let mut list =
-        Column::new().spacing(SP3 + 2.0).align_x(Alignment::Center).width(Fill).padding(Padding::from([6.0, 0.0]));
-    for page in 0..doc.count() {
+        Column::new().spacing(THUMB_GAP).align_x(Alignment::Center).width(Fill).padding(Padding::from([6.0, 0.0]));
+    let rows = doc.thumb_rows();
+    let skipped = |pages: std::ops::Range<usize>| {
+        let height = pages.map(|page| doc.thumb_height(page) + THUMB_GAP).sum::<f32>() - THUMB_GAP;
+        (height > 0.0).then(|| Space::new().height(height))
+    };
+    list = list.push(skipped(0..rows.start));
+    for page in rows.clone() {
         let size = doc.size(page);
         let marks = ThumbMarks {
             bookmark: doc.memory.bookmarks.iter().any(|(_, p)| *p == page),
@@ -65,6 +72,7 @@ fn thumbs<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
             Message::Read(Read::Go(page)),
         ));
     }
+    list = list.push(skipped(rows.end..doc.count()));
     scrollable(list)
         .id(THUMBS_ID)
         .on_scroll(|viewport| Message::Read(Read::ThumbsScrolled(viewport.absolute_offset().y)))
@@ -94,14 +102,6 @@ fn outline<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
     ui::overlay_scrollable(&app.paint, list).height(Fill).into()
 }
 
-fn chapter_of(doc: &Doc, page: usize) -> String {
-    doc.opened
-        .outline
-        .iter()
-        .rfind(|h| h.level == 0 && h.page.is_some_and(|p| p <= page))
-        .map_or_else(|| (page + 1).to_string(), |h| h.title.clone())
-}
-
 fn notes<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
     let paint = app.paint;
     let total = doc.notes.iter().filter(|n| n.mark != Mark::Ink).count();
@@ -128,12 +128,12 @@ fn notes<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
         ]
         .into();
     }
-    let mut chapter = String::new();
+    let mut above = String::new();
     for note in sorted {
-        let here = chapter_of(doc, note.page);
-        if here != chapter {
+        let here = chapter(&doc.opened.outline, note.page);
+        if here != above {
             list = list.push(ui::section_title(&paint, &here, false));
-            chapter = here;
+            above = here;
         }
         let mut meta = vec![i18n::fill(app.t(Key::PageShort), &[("n", &(note.page + 1).to_string())])];
         let fresh = !doc.saved.iter().any(|s| s.id == note.id);
@@ -214,7 +214,7 @@ fn marks<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
 fn hits<'a>(app: &'a App, doc: &'a Doc) -> Option<Element<'a, Message>> {
     let find = doc.find.as_ref().filter(|f| f.open && f.query.trim().chars().count() >= 2)?;
     let paint = app.paint;
-    let sections: std::collections::BTreeSet<String> = find.hits.iter().map(|h| chapter_of(doc, h.page)).collect();
+    let sections: std::collections::BTreeSet<&str> = find.sections.iter().map(|(_, title)| title.as_str()).collect();
     let summary = if find.hits.is_empty() && find.scanned >= doc.count() {
         app.t(Key::NoMatches).to_string()
     } else {
@@ -229,25 +229,33 @@ fn hits<'a>(app: &'a App, doc: &'a Doc) -> Option<Element<'a, Message>> {
         .spacing(6)
         .align_y(Alignment::End)
         .padding(Padding { top: 0.0, right: SP5 - 4.0, bottom: SP2, left: SP5 - 4.0 });
-    let mut list = Column::new().spacing(1).padding(Padding::from([0.0, SP2]));
-    let mut chapter = String::new();
-    for (index, hit) in find.hits.iter().enumerate() {
-        let here = chapter_of(doc, hit.page);
-        if here != chapter {
-            list = list.push(ui::section_title(&paint, &here, false));
-            chapter = here;
+    let mut list = Column::new().spacing(HIT_GAP).padding(Padding::from([0.0, SP2]));
+    let shown = find.rows(doc.viewport.height);
+    for (at, (first, title)) in find.sections.iter().enumerate() {
+        let end = find.sections.get(at + 1).map_or(find.hits.len(), |(next, _)| *next);
+        let from = shown.start.clamp(*first, end);
+        let to = shown.end.clamp(from, end);
+        let skipped =
+            |rows: usize| (rows > 0).then(|| Space::new().height(rows as f32 * (HIT_ROW + HIT_GAP) - HIT_GAP));
+        list = list.push(ui::section_title(&paint, title, false)).push(skipped(from - first));
+        for (index, hit) in (from..to).zip(&find.hits[from..to]) {
+            let row = ui::hit_row(
+                &paint,
+                &(hit.page + 1).to_string(),
+                &hit.before,
+                &hit.matched,
+                &hit.after,
+                index == find.current,
+                Message::Find(FindMsg::Pick(index)),
+            );
+            list = list.push(container(row).height(HIT_ROW));
         }
-        list = list.push(ui::hit_row(
-            &paint,
-            &(hit.page + 1).to_string(),
-            &hit.before,
-            &hit.matched,
-            &hit.after,
-            index == find.current,
-            Message::Find(FindMsg::Pick(index)),
-        ));
+        list = list.push(skipped(end - to));
     }
-    Some(column![head, ui::overlay_scrollable(&paint, list).height(Fill)].into())
+    let list = ui::overlay_scrollable(&paint, list).height(Fill).on_scroll(|viewport| {
+        Message::Find(FindMsg::Scrolled(viewport.absolute_offset().y, viewport.content_bounds().height))
+    });
+    Some(column![head, list].into())
 }
 
 fn form<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {

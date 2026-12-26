@@ -86,7 +86,12 @@ impl App {
 
     #[must_use]
     pub fn memory(&self, path: &Path) -> Memory {
-        self.memories.get(&store::key(path)).cloned().unwrap_or_default()
+        self.known(path).cloned().unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn known(&self, path: &Path) -> Option<&Memory> {
+        self.memories.get(path.to_string_lossy().as_ref())
     }
 
     #[must_use]
@@ -96,7 +101,7 @@ impl App {
             .iter()
             .filter(|entry| self.chip.takes(entry.format))
             .filter(|entry| {
-                let memory = self.memories.get(&store::key(&entry.path));
+                let memory = self.known(&entry.path);
                 match &self.place {
                     Place::Recent => true,
                     Place::Reading => memory.is_some_and(|m| m.page > 0 && m.progress() < 0.98),
@@ -117,15 +122,9 @@ impl App {
         let mut found: Vec<&Entry> = self
             .entries
             .iter()
-            .filter(|entry| {
-                self.memories
-                    .get(&store::key(&entry.path))
-                    .is_some_and(|m| (m.page > 0 && m.progress() < 0.98) || m.unsigned)
-            })
+            .filter(|entry| self.known(&entry.path).is_some_and(|m| (m.page > 0 && m.progress() < 0.98) || m.unsigned))
             .collect();
-        found.sort_by_key(|entry| {
-            std::cmp::Reverse(self.memories.get(&store::key(&entry.path)).map_or(0, |m| m.opened))
-        });
+        found.sort_by_key(|entry| std::cmp::Reverse(self.known(&entry.path).map_or(0, |m| m.opened)));
         found.truncate(3);
         found
     }
@@ -255,8 +254,16 @@ impl App {
         let target = path.clone();
         later(
             move || -> Sessions {
-                let raster = Session::open(&target, password.as_deref())?;
-                let index = Session::open(&target, password.as_deref())?;
+                let open = || Session::open(&target, password.as_deref());
+                let (raster, index) = if crate::doc::opens_directly(&target) {
+                    std::thread::scope(|scope| {
+                        let index = scope.spawn(open);
+                        (open(), index.join().unwrap_or(Err(OpenError::Damaged)))
+                    })
+                } else {
+                    (open(), open())
+                };
+                let (raster, index) = (raster?, index?);
                 let bytes = std::fs::metadata(&target).map_or(0, |meta| meta.len());
                 Ok((raster, index, bytes))
             },
@@ -276,6 +283,7 @@ impl App {
                 let opened = raster.opened().clone();
                 let memory = self.memory(&path);
                 let mut doc = Doc::new(path, opened, raster, index, memory, generation);
+                doc.viewport = self.page_area(doc.memory.side);
                 doc.dpr = self.dpr;
                 doc.bytes = bytes;
                 if doc.opened.format == Format::Djvu || doc.opened.format == Format::Tiff {
@@ -290,7 +298,6 @@ impl App {
                     doc.form = true;
                 }
                 self.doc = Some(doc);
-                self.fit_viewport();
                 self.screen = Screen::Reading;
                 self.remember_doc();
                 let jump = self.scroll_to_page();

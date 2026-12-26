@@ -61,10 +61,11 @@ impl App {
             Org::Start => {
                 doc.organizer = Some(Organizer::new(doc.count()));
                 doc.find = None;
-                return self.thumbs_range(0, 96);
+                return self.request_thumbs();
             }
             Org::Exit => {
                 doc.organizer = None;
+                return self.return_to_page();
             }
             Org::Pick(index) => {
                 let (range, toggle) = (self.modifiers.shift(), self.modifiers.control());
@@ -88,11 +89,14 @@ impl App {
                 }
             }
             Org::Reset => {
-                doc.organizer = Some(Organizer::new(doc.count()));
+                let first = doc.organizer.as_ref().map_or(0, |org| org.first);
+                doc.organizer = Some(Organizer { first, ..Organizer::new(doc.count()) });
             }
             Org::Scrolled(fraction) => {
-                let first = (fraction.clamp(0.0, 1.0) * doc.count() as f32) as usize;
-                return self.thumbs_range(first.saturating_sub(24), first + 72);
+                if let Some(org) = doc.organizer.as_mut() {
+                    org.first = (fraction.clamp(0.0, 1.0) * doc.opened.pages.len() as f32) as usize;
+                }
+                return self.request_thumbs();
             }
             Org::Insert => return self.insert_file(),
             Org::Chosen(_) => {}

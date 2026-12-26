@@ -133,15 +133,15 @@ impl App {
             shell.toast(self.t(Key::SaveFailed));
             return Task::none();
         };
-        if after == After::Stay {
-            if doc.values == values && doc.stamps == stamps && doc.notes == notes && doc.draft.is_none() {
-                let path = doc.path.clone();
-                return self.load(path, self.password.clone());
-            }
+        if doc.values != values || doc.stamps != stamps || doc.notes != notes || doc.draft.is_some() {
             // Edited during the save: keep the edits instead of reloading, and forget what is already on disk.
             doc.stamps.retain(|stamp| !stamps.contains(stamp));
             doc.saved = notes;
-            return Task::none();
+            return if after == After::Stay { Task::none() } else { self.leave(after, shell) };
+        }
+        if after == After::Stay {
+            let path = doc.path.clone();
+            return self.load(path, self.password.clone());
         }
         self.proceed(after, shell)
     }

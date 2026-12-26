@@ -1,4 +1,5 @@
-use std::io::Read;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use image::RgbaImage;
@@ -10,7 +11,7 @@ const POINTS_PER_PIXEL: f32 = 0.5;
 const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
 enum Source {
-    Zip(PathBuf, Vec<String>),
+    Zip(Box<zip::ZipArchive<BufReader<File>>>, Vec<String>),
     Folder(Vec<PathBuf>),
     Tiff(PathBuf, Vec<(u32, u32)>),
 }
@@ -58,6 +59,24 @@ fn is_image(name: &str) -> bool {
         .and_then(|e| e.to_str())
         .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
         && !name.split('/').any(|part| part.starts_with('.') || part == "__MACOSX")
+}
+
+#[must_use]
+pub fn is_zip(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+}
+
+const HEAD: u64 = 64 * 1024;
+
+fn measure(mut source: impl Read) -> Option<(u32, u32)> {
+    let size =
+        |bytes: &[u8]| image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok();
+    let mut bytes = Vec::new();
+    source.by_ref().take(HEAD).read_to_end(&mut bytes).ok()?;
+    size(&bytes).or_else(|| {
+        source.read_to_end(&mut bytes).ok()?;
+        size(&bytes)
+    })
 }
 
 type TiffDecoder = tiff::decoder::Decoder<std::io::BufReader<std::fs::File>>;
@@ -159,13 +178,13 @@ impl ImageEngine {
     pub fn open(path: &Path, format: Format) -> Result<Self, OpenError> {
         let source = if format == Format::Tiff {
             Source::Tiff(path.to_path_buf(), tiff_sizes(path)?)
-        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cbz")) {
-            let file = std::fs::File::open(path).map_err(|e| OpenError::Io(e.to_string()))?;
-            let archive = zip::ZipArchive::new(file).map_err(|_| OpenError::Damaged)?;
+        } else if is_zip(path) {
+            let file = File::open(path).map_err(|e| OpenError::Io(e.to_string()))?;
+            let archive = zip::ZipArchive::new(BufReader::new(file)).map_err(|_| OpenError::Damaged)?;
             let mut names: Vec<String> =
                 archive.file_names().flatten().filter(|n| is_image(n)).map(String::from).collect();
             names.sort_by(|a, b| natural(a, b));
-            Source::Zip(path.to_path_buf(), names)
+            Source::Zip(Box::new(archive), names)
         } else {
             Source::Folder(extract(path)?)
         };
@@ -211,11 +230,9 @@ impl ImageEngine {
         }
     }
 
-    fn bytes(&self, index: usize) -> Option<Vec<u8>> {
-        match &self.source {
-            Source::Zip(path, names) => {
-                let file = std::fs::File::open(path).ok()?;
-                let mut archive = zip::ZipArchive::new(file).ok()?;
+    fn bytes(&mut self, index: usize) -> Option<Vec<u8>> {
+        match &mut self.source {
+            Source::Zip(archive, names) => {
                 let mut entry = archive.by_name(names.get(index)?).ok()?;
                 let mut out = Vec::new();
                 entry.read_to_end(&mut out).ok()?;
@@ -226,12 +243,12 @@ impl ImageEngine {
         }
     }
 
-    fn dimensions(&self, index: usize) -> Option<(u32, u32)> {
-        if let Source::Tiff(_, sizes) = &self.source {
-            return sizes.get(index).copied();
+    fn dimensions(&mut self, index: usize) -> Option<(u32, u32)> {
+        match &mut self.source {
+            Source::Zip(archive, names) => measure(archive.by_name(names.get(index)?).ok()?),
+            Source::Folder(files) => measure(File::open(files.get(index)?).ok()?),
+            Source::Tiff(_, sizes) => sizes.get(index).copied(),
         }
-        let bytes = self.bytes(index)?;
-        image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
     }
 
     fn decode(&mut self, index: usize) -> Option<RgbaImage> {
@@ -314,6 +331,23 @@ mod tests {
         assert_eq!(first.dimensions(), (40, 60));
         assert_eq!(first.get_pixel(0, 0).0[0], 200);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_size_is_read_from_the_head_or_from_the_whole_image() {
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_pixel(40, 60, image::Rgb([9, 9, 9]))
+            .write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut late = jpeg[..2].to_vec();
+        for _ in 0..2 {
+            late.extend([0xff, 0xe1, 0xff, 0xff]);
+            late.resize(late.len() + 65_533, 0);
+        }
+        late.extend(&jpeg[2..]);
+        assert_eq!(measure(Cursor::new(&jpeg)), Some((40, 60)));
+        assert_eq!(measure(Cursor::new(&late)), Some((40, 60)));
+        assert_eq!(measure(Cursor::new(b"not an image")), None);
     }
 
     #[test]

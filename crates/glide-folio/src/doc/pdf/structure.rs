@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hayro::kurbo::{Affine, Point};
 use lopdf::{Document, Object, ObjectId};
@@ -28,7 +28,7 @@ pub(super) fn rect_of(doc: &Document, dict: &lopdf::Dictionary) -> Option<[f32; 
     (values.len() == 4).then(|| [values[0], values[1], values[2], values[3]])
 }
 
-pub(super) fn string(doc: &Document, dict: &lopdf::Dictionary, key: &[u8]) -> String {
+pub(crate) fn string(doc: &Document, dict: &lopdf::Dictionary, key: &[u8]) -> String {
     match dict.get(key) {
         Ok(Object::String(bytes, _)) => decode(bytes),
         Ok(Object::Name(name)) => String::from_utf8_lossy(name).into_owned(),
@@ -40,7 +40,7 @@ pub(super) fn string(doc: &Document, dict: &lopdf::Dictionary, key: &[u8]) -> St
     }
 }
 
-pub(super) fn resolve<'a>(doc: &'a Document, object: &'a Object) -> &'a Object {
+pub(crate) fn resolve<'a>(doc: &'a Document, object: &'a Object) -> &'a Object {
     match object {
         Object::Reference(id) => doc.get_object(*id).unwrap_or(object),
         other => other,
@@ -73,10 +73,45 @@ pub(super) fn structure(
     opened.info.fonts = read_fonts(doc, &pages);
 }
 
+fn named_dests(doc: &Document) -> HashMap<&[u8], &Object> {
+    let mut found: HashMap<&[u8], &Object> = HashMap::new();
+    let Ok(catalog) = doc.catalog() else {
+        return found;
+    };
+    if let Ok(dests) = catalog.get(b"Dests").map(|d| resolve(doc, d)).and_then(Object::as_dict) {
+        found.extend(dests.iter().map(|(name, dest)| (name.as_slice(), dest)));
+    }
+    let names = catalog.get(b"Names").map(|n| resolve(doc, n)).and_then(Object::as_dict);
+    let mut stack: Vec<&Object> = names.and_then(|n| n.get(b"Dests")).into_iter().collect();
+    let mut seen = HashSet::new();
+    while let Some(node) = stack.pop() {
+        if let Object::Reference(id) = node
+            && !seen.insert(*id)
+        {
+            continue;
+        }
+        let Ok(node) = resolve(doc, node).as_dict() else {
+            continue;
+        };
+        if let Ok(names) = node.get(b"Names").map(|n| resolve(doc, n)).and_then(Object::as_array) {
+            for pair in names.chunks_exact(2) {
+                if let Object::String(name, _) = resolve(doc, &pair[0]) {
+                    found.entry(name).or_insert(&pair[1]);
+                }
+            }
+        }
+        if let Ok(kids) = node.get(b"Kids").map(|k| resolve(doc, k)).and_then(Object::as_array) {
+            stack.extend(kids);
+        }
+    }
+    found
+}
+
 fn read_annotations(
     doc: &Document, pages: &[ObjectId], transforms: &[Affine], opened: &mut Opened, links: &mut [Vec<Link>],
 ) {
     let page_of = |id: ObjectId| pages.iter().position(|page| *page == id);
+    let named = named_dests(doc);
     for (index, page) in pages.iter().enumerate() {
         let Some(transform) = transforms.get(index).copied() else {
             continue;
@@ -93,7 +128,7 @@ fn read_annotations(
             };
             let area = map_rect(transform, rect);
             if subtype == b"Link" {
-                if let Some(target) = link_target(doc, dict, &page_of)
+                if let Some(target) = link_target(doc, dict, &named, &page_of)
                     && let Some(list) = links.get_mut(index)
                 {
                     list.push(Link { rect: area, target });
@@ -271,10 +306,14 @@ fn signature_stamps(doc: &Document, pages: &[ObjectId]) -> Vec<String> {
 }
 
 fn link_target(
-    doc: &Document, dict: &lopdf::Dictionary, page_of: &dyn Fn(ObjectId) -> Option<usize>,
+    doc: &Document, dict: &lopdf::Dictionary, named: &HashMap<&[u8], &Object>,
+    page_of: &dyn Fn(ObjectId) -> Option<usize>,
 ) -> Option<Target> {
     let dest_page = |dest: &Object| -> Option<Target> {
-        let dest = resolve(doc, dest);
+        let dest = match resolve(doc, dest) {
+            Object::String(name, _) | Object::Name(name) => resolve(doc, named.get(name.as_slice())?),
+            other => other,
+        };
         let array = match dest {
             Object::Array(items) => items.clone(),
             Object::Dictionary(d) => {

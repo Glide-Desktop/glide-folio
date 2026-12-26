@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use glide_sdk::Shell;
 use glide_sdk::widget::PageEvent;
 use iced::Task;
@@ -7,15 +9,22 @@ use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use super::{App, Message, NoteMsg};
 use crate::doc::{Link, Mark, PageText, Target};
 use crate::i18n::Key;
-use crate::reader::{Hover, MARGIN, Ocr, Tool, ZOOM_LEVELS};
+use crate::reader::{GAP, Hover, MARGIN, Ocr, Tool, ZOOM_LEVELS};
 use crate::store::{Layout, Memory, Paper, Tab, Zoom};
 
-pub const THUMB_ROW: f32 = 158.0;
+const SETTLE: Duration = Duration::from_millis(500);
 
 #[must_use]
 pub fn openable(uri: &str) -> bool {
     let scheme = uri.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
     matches!(scheme.as_deref(), Some("http" | "https" | "mailto"))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Skip {
+    Tile((usize, usize, Paper)),
+    Text(usize),
+    Thumb(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +33,7 @@ pub enum Read {
     Tile(u64, bool, (usize, usize, Paper), Option<Handle>),
     Thumb(u64, usize, Option<Handle>),
     Text(u64, usize, PageText, Vec<Link>),
+    Skipped(u64, Skip),
     Scrolled(iced::Rectangle, AbsoluteOffset),
     Reflowed(f32),
     Scroll(i32),
@@ -53,23 +63,54 @@ pub enum Read {
 }
 
 impl App {
-    pub fn fit_viewport(&mut self) -> bool {
+    #[must_use]
+    pub fn page_area(&self, side: bool) -> iced::Size {
         let window = self.window.size;
-        let Some(doc) = self.doc.as_mut() else {
-            return false;
-        };
-        let panel = if doc.memory.side { crate::view::SIDEBAR + 1.0 } else { 0.0 };
-        let size = iced::Size::new(
+        let panel = if side { crate::view::SIDEBAR + 1.0 } else { 0.0 };
+        iced::Size::new(
             (window.width - panel).max(320.0),
             (window.height - glide_sdk::window::HEADER - glide_sdk::widget::STATUS_BAR).max(240.0),
-        );
-        let changed = (doc.viewport.width - size.width).abs() > 0.5 || (doc.viewport.height - size.height).abs() > 0.5;
-        doc.viewport = size;
-        changed
+        )
     }
 
-    pub fn scroll_to_page(&self) -> Task<Message> {
+    pub fn fit_viewport(&mut self) -> Task<Message> {
         let Some(doc) = self.doc.as_ref() else {
+            return Task::none();
+        };
+        let size = self.page_area(doc.memory.side);
+        if (doc.viewport.width - size.width).abs() > 0.5 || (doc.viewport.height - size.height).abs() > 0.5 {
+            let from = doc.scroll;
+            return self.resize(size, from);
+        }
+        Task::none()
+    }
+
+    fn resize(&mut self, size: iced::Size, from: f32) -> Task<Message> {
+        let Some(doc) = self.doc.as_mut() else {
+            return Task::none();
+        };
+        let stay = if doc.reflow() {
+            doc.viewport = size;
+            Task::none()
+        } else {
+            doc.resize(size);
+            self.scroll_pages(from)
+        };
+        Task::batch([stay, self.request_visible(), self.request_thumbs()])
+    }
+
+    fn scroll_pages(&mut self, from: f32) -> Task<Message> {
+        let Some(doc) = self.doc.as_mut() else {
+            return Task::none();
+        };
+        if (doc.scroll - from).abs() > 0.5 {
+            doc.asked = Some((doc.scroll, Instant::now()));
+        }
+        iced::widget::operation::scroll_to(crate::view::PAGES_ID, AbsoluteOffset { x: doc.scroll_x, y: doc.scroll })
+    }
+
+    pub(super) fn scroll_to_page(&mut self) -> Task<Message> {
+        let Some(doc) = self.doc.as_mut() else {
             return Task::none();
         };
         if doc.reflow() {
@@ -81,8 +122,16 @@ impl App {
         if doc.memory.layout == Layout::Single {
             return Task::none();
         }
-        let y = (doc.top_of(doc.page()) - MARGIN).max(0.0);
-        iced::widget::operation::scroll_to(crate::view::PAGES_ID, AbsoluteOffset { x: doc.scroll_x, y })
+        let from = doc.scroll;
+        doc.scroll = doc.within(doc.top_of(doc.page()) - MARGIN);
+        self.scroll_pages(from)
+    }
+
+    pub(super) fn return_to_page(&mut self) -> Task<Message> {
+        if let Some(doc) = self.doc.as_mut() {
+            doc.scroll = 0.0;
+        }
+        Task::batch([self.relayout(), self.request_thumbs()])
     }
 
     fn relayout(&mut self) -> Task<Message> {
@@ -94,12 +143,11 @@ impl App {
         let Some(doc) = self.doc.as_mut() else {
             return Task::none();
         };
-        let page = doc.go(page, remember);
+        doc.go(page, remember);
         if remember {
-            doc.back_chip = doc.history.last().map(|from| (*from, std::time::Instant::now()));
+            doc.back_chip = doc.history.last().map(|from| (*from, Instant::now()));
         }
-        let near = self.thumbs_range(page.saturating_sub(4), page + 10);
-        Task::batch([self.scroll_to_page(), self.request_visible(), near])
+        Task::batch([self.scroll_to_page(), self.request_visible(), self.request_thumbs()])
     }
 
     pub fn read(&mut self, read: Read, shell: &mut Shell<Message>) -> Task<Message> {
@@ -115,6 +163,7 @@ impl App {
                 }
             }
             Read::Text(at, page, text, links) => self.text_ready(at, page, text, links),
+            Read::Skipped(at, skip) => return self.skipped(at, skip),
             Read::Reflowed(offset) => {
                 if let Some(doc) = self.doc.as_mut()
                     && offset.is_finite()
@@ -126,8 +175,10 @@ impl App {
             Read::Scroll(by) => return self.scroll_by(by, shell),
             Read::Scrolled(bounds, offset) => return self.scrolled(bounds, offset),
             Read::ThumbsScrolled(offset) => {
-                let first = (offset / THUMB_ROW).floor().max(0.0) as usize;
-                return self.thumbs_range(first.saturating_sub(2), first + 10);
+                if let Some(doc) = self.doc.as_mut() {
+                    doc.thumbs_scroll = offset;
+                }
+                return self.request_thumbs();
             }
             Read::Go(page) => return self.jump(page, false),
             Read::Step(by) => return self.step(by),
@@ -140,21 +191,14 @@ impl App {
             }
             Read::Back => return self.back(),
             Read::Forward => return self.forward(),
-            Read::Tab(tab) => {
-                if let Some(doc) = self.doc.as_mut() {
-                    doc.memory.tab = tab;
-                    doc.form = false;
-                }
-                return self.request_thumbs();
-            }
+            Read::Tab(tab) => return self.show_tab(tab),
             Read::ToggleSide => {
                 if let Some(doc) = self.doc.as_mut() {
                     doc.memory.side = !doc.memory.side;
                 }
-                self.fit_viewport();
-                return Task::batch([self.request_visible(), self.request_thumbs()]);
+                return Task::batch([self.fit_viewport(), self.request_thumbs()]);
             }
-            Read::Layout(layout) => return self.arrange(|memory| memory.layout = layout),
+            Read::Layout(layout) => return self.lay_out(layout),
             Read::Zoom(zoom) => return self.arrange(|memory| memory.zoom = zoom),
             Read::ZoomBy(by) => return self.zoom_by(by),
             Read::ZoomWheel(by) => return self.zoom_by(i32::from(by)),
@@ -224,6 +268,25 @@ impl App {
         Task::none()
     }
 
+    fn skipped(&mut self, at: u64, skip: Skip) -> Task<Message> {
+        let Some(doc) = self.doc.as_mut().filter(|doc| at == doc.generation) else {
+            return Task::none();
+        };
+        match skip {
+            Skip::Tile(key) => {
+                doc.pending.remove(&key);
+            }
+            Skip::Text(page) => {
+                doc.texts_pending.remove(&page);
+            }
+            Skip::Thumb(page) => {
+                doc.thumbs_pending.remove(&page);
+                return self.request_thumbs();
+            }
+        }
+        self.request_visible()
+    }
+
     fn text_ready(&mut self, at: u64, page: usize, text: PageText, links: Vec<Link>) {
         if let Some(doc) = self.doc.as_mut().filter(|doc| at == doc.generation) {
             doc.texts_pending.remove(&page);
@@ -272,17 +335,23 @@ impl App {
         let Some(doc) = self.doc.as_mut() else {
             return Task::none();
         };
-        let resized =
-            (doc.viewport.width - bounds.width).abs() > 1.0 || (doc.viewport.height - bounds.height).abs() > 1.0;
+        if (doc.viewport.width - bounds.width).abs() > 1.0 || (doc.viewport.height - bounds.height).abs() > 1.0 {
+            return self.resize(bounds.size(), offset.y);
+        }
         doc.viewport = bounds.size();
+        if let Some((asked, since)) = doc.asked.take()
+            && since.elapsed() < SETTLE
+            && (asked - offset.y).abs() > GAP
+        {
+            return Task::none();
+        }
         doc.scroll = offset.y;
         doc.scroll_x = offset.x;
         let current = doc.page_at_centre();
         if current != doc.memory.page && doc.memory.layout != Layout::Single {
             doc.memory.page = current;
         }
-        let thumbs = if resized { Task::none() } else { self.request_thumbs() };
-        Task::batch([self.request_visible(), thumbs])
+        self.request_visible()
     }
 
     fn step(&mut self, by: i32) -> Task<Message> {
@@ -315,6 +384,24 @@ impl App {
         };
         doc.history.push(doc.page());
         self.jump(page, false)
+    }
+
+    fn show_tab(&mut self, tab: Tab) -> Task<Message> {
+        if let Some(doc) = self.doc.as_mut() {
+            if doc.memory.tab != tab {
+                doc.thumbs_scroll = 0.0;
+            }
+            doc.memory.tab = tab;
+            doc.form = false;
+        }
+        self.request_thumbs()
+    }
+
+    fn lay_out(&mut self, layout: Layout) -> Task<Message> {
+        if let Some(doc) = self.doc.as_mut().filter(|doc| doc.memory.layout == Layout::Single) {
+            doc.scroll = 0.0;
+        }
+        self.arrange(|memory| memory.layout = layout)
     }
 
     fn arrange(&mut self, change: impl FnOnce(&mut Memory)) -> Task<Message> {
@@ -357,7 +444,7 @@ impl App {
                         }
                     });
                 }
-                Task::none()
+                self.request_thumbs()
             }
             PageEvent::Click(x, y) => {
                 let Some(doc) = self.doc.as_ref() else {

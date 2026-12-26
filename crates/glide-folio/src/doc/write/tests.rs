@@ -131,6 +131,32 @@ fn filling_keeps_the_original_bytes_and_uses_each_widgets_own_states() {
 }
 
 #[test]
+fn a_form_with_indirect_lists_is_filled_and_an_unknown_field_is_an_error() {
+    let mut doc = Document::load_mem(&form_sample()).unwrap();
+    let form = doc.catalog().unwrap().get(b"AcroForm").unwrap().as_reference().unwrap();
+    let fields = doc.get_dictionary(form).unwrap().get(b"Fields").unwrap().clone();
+    let radio = fields.as_array().unwrap()[1].as_reference().unwrap();
+    let kids = doc.get_dictionary(radio).unwrap().get(b"Kids").unwrap().clone();
+    let fields = doc.add_object(fields);
+    let kids = doc.add_object(kids);
+    doc.get_dictionary_mut(form).unwrap().set("Fields", fields);
+    doc.get_dictionary_mut(radio).unwrap().set("Kids", kids);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let path = temp("indirect", &bytes);
+    let values = [("agree".to_string(), "true".to_string()), ("size".to_string(), "B".to_string())];
+    fill(&path, &values, &[], None, &path).unwrap();
+    let engine = PdfEngine::open(&path, None, Format::Pdf, None).unwrap();
+    let find = |name: &str| engine.opened().fields.iter().find(|f| f.name == name).unwrap();
+    assert_eq!(find("agree").kind, super::super::FieldKind::Check(true));
+    assert_eq!(find("size").value, "B");
+    let before = std::fs::read(&path).unwrap();
+    let lost = [("missing".to_string(), "typed".to_string())];
+    assert_eq!(fill(&path, &lost, &[], None, &path), Err(WriteError::Unreadable));
+    assert_eq!(std::fs::read(&path).unwrap(), before, "a failed save leaves the file alone");
+}
+
+#[test]
 fn dropping_a_page_drops_its_fields_and_the_page_itself() {
     let path = temp("organise-fields", &form_sample());
     let original = Document::load(&path).unwrap();

@@ -149,7 +149,7 @@ pub fn trimmed(memories: &BTreeMap<String, Memory>) -> BTreeMap<String, Memory> 
 }
 
 pub fn save_memories(memories: &BTreeMap<String, Memory>) {
-    if let (Some(path), Ok(text)) = (state_file(), toml::to_string(&trimmed(memories))) {
+    if let (Some(path), Ok(text)) = (state_file(), toml::to_string(memories)) {
         let _ = write_atomic(&path, &text);
     }
 }

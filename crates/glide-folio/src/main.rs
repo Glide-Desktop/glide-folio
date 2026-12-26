@@ -10,6 +10,7 @@ fn main() -> std::process::ExitCode {
         .min_size(720.0, 480.0)
         .fonts(glide_sdk::theme::MONO_FONTS)
         .single_instance("org.glide.Folio")
+        .path_arguments()
         .chrome(glide_sdk::Chrome::Own);
     match glide_sdk::run::<App>(settings) {
         Ok(()) => std::process::ExitCode::SUCCESS,

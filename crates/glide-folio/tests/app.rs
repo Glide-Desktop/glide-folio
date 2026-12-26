@@ -86,6 +86,63 @@ fn sign_anywhere(app: &mut Harness<App>) {
     app.message(Message::Form(Form::Mode(false)));
 }
 
+fn searching(app: &mut Harness<App>, path: &Path) {
+    app.message(Message::Find(FindMsg::Open));
+    app.message(Message::Find(FindMsg::Query("fingers".into())));
+    let generation = app.app().doc.as_ref().unwrap().find.as_ref().unwrap().generation;
+    let mut session = Session::local(path, None).unwrap();
+    let pages = (0..4).map(|page| (page, session.text(page))).collect();
+    app.message(Message::Find(FindMsg::Chunk(generation, 4, pages)));
+    let doc = app.app().doc.as_ref().unwrap();
+    assert_eq!(doc.find.as_ref().unwrap().hits.len(), 1, "the word is found once");
+    assert_eq!(doc.page(), 1, "the first hit takes the reader to its page");
+    app.message(Message::Find(FindMsg::Close));
+    let closed = app.app().doc.as_ref().unwrap().find.as_ref().unwrap().generation;
+    assert!(closed > generation, "a closed search stops scanning");
+    app.message(Message::Read(Read::Go(3)));
+    app.message(Message::Find(FindMsg::Query("Chapter".into())));
+    let generation = closed + 1;
+    let texts: Vec<_> = (0..4).map(|page| (page, session.text(page))).collect();
+    app.message(Message::Find(FindMsg::Chunk(generation, 3, texts)));
+    let doc = app.app().doc.as_ref().unwrap();
+    assert_eq!((doc.find.as_ref().unwrap().hits.len(), doc.page()), (2, 0), "the first of several matches is shown");
+    app.message(Message::Read(Read::Go(1)));
+    app.message(Message::Find(FindMsg::Chunk(generation, 4, Vec::new())));
+    let doc = app.app().doc.as_ref().unwrap();
+    assert_eq!((doc.find.as_ref().unwrap().hits.len(), doc.page()), (3, 1), "later matches do not move the reader");
+    app.message(Message::Find(FindMsg::Close));
+}
+
+fn full_screen_views(app: &mut Harness<App>) {
+    let page = |app: &Harness<App>| app.app().doc.as_ref().unwrap().page();
+    let top = |app: &Harness<App>| {
+        let size = app.app().doc.as_ref().unwrap().viewport;
+        Message::Read(Read::Scrolled(
+            iced::Rectangle::with_size(size),
+            iced::widget::scrollable::AbsoluteOffset::default(),
+        ))
+    };
+    app.message(Message::Read(Read::Go(0)));
+    app.message(Message::Show(Show::Bare(true)));
+    assert_eq!(app.app().doc.as_ref().unwrap().memory.layout, Layout::Single, "the shown page is the one drawn");
+    app.message(Message::Read(Read::Go(2)));
+    assert_eq!(app.app().doc.as_ref().unwrap().visible(), vec![2]);
+    app.message(Message::Show(Show::Present));
+    app.message(Message::Show(Show::Exit));
+    let doc = app.app().doc.as_ref().unwrap();
+    assert!(doc.bare && doc.memory.layout == Layout::Single, "the presentation returns to the full page");
+    app.message(Message::Show(Show::Bare(false)));
+    let doc = app.app().doc.as_ref().unwrap();
+    assert_eq!(doc.memory.layout, Layout::Continuous);
+    assert!((doc.scroll - (doc.top_of(2) - 24.0)).abs() < 1.0, "the reader goes to the page that was shown");
+    app.message(top(app));
+    assert_eq!(page(app), 2, "the new page list starts at the top and must not become the reading position");
+    app.message(Message::Org(Org::Start));
+    app.message(Message::Org(Org::Exit));
+    app.message(top(app));
+    assert_eq!(page(app), 2);
+}
+
 #[test]
 fn reading_a_document_end_to_end() {
     let root = isolate();
@@ -110,16 +167,7 @@ fn reading_a_document_end_to_end() {
     );
     app.message(Message::Read(Read::ToggleSide));
 
-    app.message(Message::Find(FindMsg::Open));
-    app.message(Message::Find(FindMsg::Query("fingers".into())));
-    let generation = app.app().doc.as_ref().unwrap().find.as_ref().unwrap().generation;
-    let mut session = Session::local(&path, None).unwrap();
-    let pages = (0..4).map(|page| (page, session.text(page))).collect();
-    app.message(Message::Find(FindMsg::Chunk(generation, 4, pages)));
-    let doc = app.app().doc.as_ref().unwrap();
-    assert_eq!(doc.find.as_ref().unwrap().hits.len(), 1, "the word is found once");
-    assert_eq!(doc.page(), 1, "the first hit takes the reader to its page");
-    app.message(Message::Find(FindMsg::Close));
+    searching(&mut app, &path);
 
     app.message(Message::Note(NoteMsg::Tool(Some(Tool::Highlight))));
     app.message(Message::Note(NoteMsg::Selected(1, vec![0, 1])));
@@ -159,11 +207,16 @@ fn reading_a_document_end_to_end() {
     assert_eq!(app.app().doc.as_ref().unwrap().memory.layout, Layout::Spread, "the presentation gives the layout back");
     app.message(Message::Read(Read::Layout(Layout::Continuous)));
 
+    full_screen_views(&mut app);
+
     app.message(Message::Note(NoteMsg::Tool(Some(Tool::Highlight))));
     app.message(Message::Note(NoteMsg::Selected(1, vec![0])));
     app.message(Message::Read(Read::Library));
     assert!(matches!(app.app().screen, Screen::Reading), "unsaved notes keep the document open until answered");
     assert_eq!(app.app().doc.as_ref().unwrap().notes.len(), 1);
+    let generation = app.app().generation;
+    app.message(Message::Note(NoteMsg::Saved(generation, Ok((Vec::new(), Vec::new())), After::Library)));
+    assert!(matches!(app.app().screen, Screen::Reading), "a note added during the save keeps the document open");
     app.message(Message::Note(NoteMsg::Discard(After::Library)));
     assert!(matches!(app.app().screen, Screen::Library));
     let memories = app.app().memories.clone();

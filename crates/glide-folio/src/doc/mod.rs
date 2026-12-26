@@ -307,28 +307,44 @@ pub struct Opened {
     pub right_to_left: bool,
 }
 
-pub trait Engine: Send {
+pub trait Engine {
     fn opened(&self) -> &Opened;
     fn render(&mut self, page: usize, scale: f32) -> Option<image::RgbaImage>;
     fn text(&mut self, page: usize) -> PageText;
     fn links(&mut self, page: usize) -> Vec<Link>;
 }
 
-pub fn open(path: &Path, password: Option<&str>) -> Result<Box<dyn Engine>, OpenError> {
+fn open_pdf(path: &Path, password: Option<&str>, format: Format) -> Result<pdf::PdfEngine, OpenError> {
+    if format == Format::Pdf {
+        return pdf::PdfEngine::open(path, password, format, None);
+    }
+    let converted = convert::to_pdf(path, format)?;
+    let view_only = (format == Format::Office).then(|| path.to_path_buf());
+    pdf::PdfEngine::open(&converted, password, format, view_only)
+}
+
+pub fn open(path: &Path, password: Option<&str>) -> Result<Box<dyn Engine + Send>, OpenError> {
+    let format = Format::of(path).ok_or(OpenError::Unsupported)?;
+    Ok(match format {
+        Format::Comic | Format::Tiff => Box::new(comic::ImageEngine::open(path, format)?),
+        Format::Epub => Box::new(epub::EpubEngine::open(path)?),
+        _ => Box::new(open_pdf(path, password, format)?),
+    })
+}
+
+pub fn open_kept(path: &Path, password: Option<&str>) -> Result<Box<dyn Engine>, OpenError> {
     let format = Format::of(path).ok_or(OpenError::Unsupported)?;
     match format {
-        Format::Pdf => {
-            pdf::PdfEngine::open(path, password, format, None).map(|engine| Box::new(engine) as Box<dyn Engine>)
-        }
-        Format::Comic | Format::Tiff => {
-            comic::ImageEngine::open(path, format).map(|engine| Box::new(engine) as Box<dyn Engine>)
-        }
-        Format::Epub => epub::EpubEngine::open(path).map(|engine| Box::new(engine) as Box<dyn Engine>),
-        Format::PostScript | Format::Djvu | Format::Xps | Format::Office => {
-            let converted = convert::to_pdf(path, format)?;
-            let view_only = (format == Format::Office).then(|| path.to_path_buf());
-            pdf::PdfEngine::open(&converted, password, format, view_only)
-                .map(|engine| Box::new(engine) as Box<dyn Engine>)
-        }
+        Format::Comic | Format::Tiff | Format::Epub => open(path, password).map(|engine| engine as Box<dyn Engine>),
+        _ => Ok(Box::new(pdf::KeptPdf::new(open_pdf(path, password, format)?))),
+    }
+}
+
+#[must_use]
+pub fn opens_directly(path: &Path) -> bool {
+    match Format::of(path) {
+        Some(Format::Pdf | Format::Tiff | Format::Epub) => true,
+        Some(Format::Comic) => comic::is_zip(path),
+        _ => false,
     }
 }

@@ -111,13 +111,99 @@ fn spreads_keep_the_cover_alone_and_flip_for_right_to_left() {
 }
 
 #[test]
-fn the_tile_cache_keeps_only_the_newest() {
+fn the_tile_cache_keeps_the_newest_and_the_pages_on_screen() {
     let mut doc = doc(1);
+    let shown = doc.shown_tiles()[0];
     for page in 0..TILE_LIMIT + 4 {
-        doc.store_tile((page, 2, Paper::White), Handle::from_rgba(1, 1, vec![0, 0, 0, 255]));
+        doc.store_tile((page, shown.1, Paper::White), Handle::from_rgba(1, 1, vec![0, 0, 0, 255]));
     }
     assert_eq!(doc.tiles.len(), TILE_LIMIT);
-    assert!(!doc.tiles.contains_key(&(0, 2, Paper::White)));
+    assert!(doc.tiles.contains_key(&shown), "the page being read is never dropped");
+    assert!(!doc.tiles.contains_key(&(1, shown.1, Paper::White)), "the oldest of the others goes first");
+}
+
+#[test]
+fn the_tile_cache_is_limited_by_size_and_keeps_a_stand_in() {
+    let mut doc = doc(1);
+    let (page, step, paper) = doc.shown_tiles()[0];
+    let big = || Handle::from_rgba(1, 1, vec![0; TILE_BYTES / 2 - 1]);
+    doc.store_tile((page, step + 1, paper), big());
+    for other in 1..4 {
+        doc.store_tile((other, step, paper), big());
+    }
+    assert_eq!(doc.tiles.len(), 2);
+    assert!(doc.tiles.contains_key(&(page, step + 1, paper)), "the old zoom stays until the new one is drawn");
+    doc.store_tile((page, step, paper), big());
+    doc.store_tile((4, step, paper), big());
+    assert!(doc.tiles.contains_key(&(page, step, paper)));
+    assert!(!doc.tiles.contains_key(&(page, step + 1, paper)));
+}
+
+#[test]
+fn a_resize_stays_at_the_same_place() {
+    let mut doc = doc(9);
+    doc.viewport = iced::Size::new(660.0, 600.0);
+    doc.go(5, false);
+    doc.scroll = doc.top_of(5) + 100.0;
+    let zoom = doc.zoom();
+    doc.resize(iced::Size::new(1200.0, 600.0));
+    assert!(doc.zoom() > zoom * 1.5);
+    assert!((doc.scroll - doc.top_of(5) - 100.0 * doc.zoom() / zoom).abs() < 0.5);
+    assert_eq!(doc.page_at_centre(), 5);
+}
+
+#[test]
+fn thumbnails_are_wanted_only_where_they_are_shown() {
+    let mut doc = doc(60);
+    doc.viewport = iced::Size::new(660.0, 600.0);
+    let rows = doc.thumb_rows();
+    assert_eq!(rows.start, 0);
+    assert!(rows.end > 4 && rows.end < 12, "{rows:?}");
+    let height = doc.thumb_height(0) + 14.0;
+    doc.thumbs_scroll = 30.0 * height;
+    let rows = doc.thumb_rows();
+    assert!(rows.contains(&30) && rows.contains(&34) && !rows.contains(&20) && !rows.contains(&45), "{rows:?}");
+    doc.memory.side = false;
+    assert!(doc.thumbs_on_screen().is_empty());
+    let now = Instant::now();
+    doc.present = Some(Present { started: now, paused: None, moved: now });
+    doc.go(7, false);
+    assert_eq!(doc.thumbs_on_screen(), vec![8]);
+}
+
+#[test]
+fn the_organizer_wants_every_page_on_screen_at_both_ends() {
+    let mut doc = doc(400);
+    doc.viewport = iced::Size::new(1680.0, 1100.0);
+    let shown = 15 * 6;
+    doc.organizer = Some(Organizer::new(400));
+    let wanted = doc.thumbs_on_screen();
+    assert!((0..shown).all(|page| wanted.contains(&page)));
+    doc.organizer = Some(Organizer { first: 400, ..Organizer::new(400) });
+    let wanted = doc.thumbs_on_screen();
+    assert!((400 - shown..400).all(|page| wanted.contains(&page)));
+}
+
+#[test]
+fn search_results_are_grouped_and_only_the_visible_rows_are_built() {
+    let outline = [("One", 0), ("Two", 50)].map(|(title, page)| crate::doc::Heading {
+        title: title.into(),
+        level: 0,
+        page: Some(page),
+    });
+    let mut find = Find::new();
+    for page in 0..100 {
+        let hit = Hit { page, rects: vec![], before: String::new(), matched: "x".into(), after: String::new() };
+        find.add(page, vec![hit; 10], &outline);
+    }
+    assert_eq!(find.sections, vec![(0, "One".to_string()), (500, "Two".to_string())]);
+    let rows = find.rows(700.0);
+    assert!(rows.start == 0 && rows.end >= 27 && rows.end < 40, "{rows:?}");
+    find.scroll = 600.0 * (HIT_ROW + HIT_GAP);
+    let rows = find.rows(700.0);
+    assert!(rows.contains(&599) && rows.contains(&613) && rows.len() < 60, "{rows:?}");
+    find.scroll = 1e9;
+    assert_eq!(find.rows(700.0), 1000..1000);
 }
 
 #[test]

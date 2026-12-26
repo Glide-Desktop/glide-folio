@@ -72,6 +72,7 @@ impl App {
     fn view_menu(&self) -> Menu<Message> {
         let doc = self.doc.as_ref();
         let reading = self.reading();
+        let bare = doc.is_some_and(|d| d.bare);
         Menu::new(
             self.t(Key::ViewMenu),
             vec![
@@ -101,7 +102,9 @@ impl App {
                 Item::action(self.t(Key::LayoutSpread), Message::Read(Read::Layout(Layout::Spread))).enabled(reading),
                 Item::separator(),
                 Item::action(self.t(Key::Presentation), Message::Show(Show::Present)).shortcut("F5").enabled(reading),
-                Item::action(self.t(Key::Fullscreen), Message::Show(Show::Bare(true))).shortcut("F11").enabled(reading),
+                Item::action(self.t(Key::Fullscreen), Message::Show(Show::Bare(!bare)))
+                    .shortcut("F11")
+                    .enabled(reading),
             ],
         )
     }
@@ -182,7 +185,7 @@ impl App {
             glyph(Item::action(self.t(Key::PaperNight), Message::Read(Read::Paper(Paper::Night))), Icon::Paper)
                 .checked(paper == Paper::Night),
             glyph(Item::action(self.t(Key::Presentation), Message::Show(Show::Present)), Icon::Screen).shortcut("F5"),
-            glyph(Item::action(self.t(Key::Fullscreen), Message::Show(Show::Bare(true))), Icon::Fullscreen)
+            glyph(Item::action(self.t(Key::Fullscreen), Message::Show(Show::Bare(!doc.bare))), Icon::Fullscreen)
                 .shortcut("F11"),
             Item::separator(),
             Item::heading(self.t(Key::DocumentHeading)),

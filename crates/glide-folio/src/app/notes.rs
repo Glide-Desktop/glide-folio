@@ -153,7 +153,10 @@ impl App {
                 }
             }
             NoteMsg::Save => return self.save_notes(After::Stay, shell),
-            NoteMsg::SaveThen(after) => return self.save_notes(after, shell),
+            NoteMsg::SaveThen(after) => {
+                doc.save_draft(iso_now());
+                return self.save_notes(after, shell);
+            }
             NoteMsg::Saved(generation, result, after) => return self.notes_saved(generation, result, after, shell),
             NoteMsg::Discard(after) => {
                 doc.notes = doc.saved.clone();
@@ -161,11 +164,15 @@ impl App {
             }
             NoteMsg::Export => return self.choose_export(),
             NoteMsg::Exported(target) => return self.export_notes(target),
-            NoteMsg::Bookmark => self.add_bookmark(),
+            NoteMsg::Bookmark => {
+                self.add_bookmark();
+                self.note_doc(false);
+            }
             NoteMsg::BookmarkRemove(index) => {
                 if index < doc.memory.bookmarks.len() {
                     doc.memory.bookmarks.remove(index);
                 }
+                self.note_doc(false);
             }
             NoteMsg::BookmarkGo(index) => {
                 let page = doc.memory.bookmarks.get(index).map(|(_, p)| *p);
@@ -244,14 +251,14 @@ impl App {
         };
         match result {
             Ok((sent, written)) => {
-                if doc.notes == sent && doc.draft.is_none() {
-                    doc.notes.clone_from(&written);
-                    doc.saved = written;
-                    doc.undo.clear();
-                    doc.focus = None;
-                } else {
+                if doc.notes != sent || doc.draft.is_some() {
                     doc.saved = sent;
+                    return if after == After::Stay { Task::none() } else { self.leave(after, shell) };
                 }
+                doc.notes.clone_from(&written);
+                doc.saved = written;
+                doc.undo.clear();
+                doc.focus = None;
                 self.proceed(after, shell)
             }
             Err(reason) => {

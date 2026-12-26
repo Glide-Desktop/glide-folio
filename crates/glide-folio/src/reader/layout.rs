@@ -1,8 +1,19 @@
+use std::ops::Range;
+
+use glide_sdk::widget::THUMB_WIDTH;
 use iced::widget::image::Handle;
 
-use super::{Doc, GAP, MARGIN, STEPS, TILE_LIMIT};
-use crate::doc::Size;
-use crate::store::{Layout, Paper, Zoom};
+use super::{Doc, GAP, Hover, MARGIN, STEPS, TILE_BYTES, TILE_LIMIT};
+use crate::doc::{Size, Target};
+use crate::store::{Layout, Paper, Tab, Zoom};
+
+pub const THUMB_GAP: f32 = 14.0;
+const THUMB_FRAME: f32 = 24.0;
+const ORGANIZER_CELL: f32 = 120.0 * 116.0;
+
+fn bytes(handle: &Handle) -> usize {
+    if let Handle::Rgba { pixels, .. } = handle { pixels.len() } else { 0 }
+}
 
 impl Doc {
     #[must_use]
@@ -154,6 +165,62 @@ impl Doc {
             .or_else(|| self.tiles.iter().find(|((p, _, _), _)| *p == page).map(|(_, h)| h.clone()))
     }
 
+    #[must_use]
+    pub fn within(&self, y: f32) -> f32 {
+        let heights = self.row_heights(&self.rows());
+        let tall = heights.iter().map(|h| h + GAP).sum::<f32>() - GAP + 2.0 * MARGIN;
+        y.clamp(0.0, (tall - self.viewport.height).max(0.0))
+    }
+
+    pub fn resize(&mut self, viewport: iced::Size) {
+        let page = self.page();
+        let tall = self.size(page).h.max(1.0);
+        let place = (self.scroll - self.top_of(page)) / (tall * self.zoom());
+        self.viewport = viewport;
+        self.scroll = self.within(self.top_of(page) + place * tall * self.zoom());
+    }
+
+    #[must_use]
+    pub fn thumb_height(&self, page: usize) -> f32 {
+        let size = self.size(page);
+        (THUMB_WIDTH * (size.h / size.w.max(1.0))).round() + THUMB_FRAME
+    }
+
+    #[must_use]
+    pub fn thumb_rows(&self) -> Range<usize> {
+        let (from, to) = (self.thumbs_scroll - self.viewport.height, self.thumbs_scroll + self.viewport.height * 2.0);
+        let mut bottom = 0.0;
+        let mut seen = (0..self.count()).filter(|page| {
+            let top = bottom;
+            bottom = top + self.thumb_height(*page) + THUMB_GAP;
+            bottom >= from && top <= to
+        });
+        let Some(first) = seen.next() else {
+            return 0..0;
+        };
+        first..seen.last().unwrap_or(first) + 1
+    }
+
+    #[must_use]
+    pub fn thumbs_on_screen(&self) -> Vec<usize> {
+        let linked = match self.hover {
+            Some(Hover::Link(page, index)) => self.links.get(&page).and_then(|links| links.get(index)),
+            _ => None,
+        };
+        let linked = linked.and_then(|link| if let Target::Page(to) = link.target { Some(to) } else { None });
+        let shown = if self.present.is_some() {
+            self.page() + 1..self.page() + 2
+        } else if let Some(org) = &self.organizer {
+            let seen = (self.viewport.width * self.viewport.height / ORGANIZER_CELL) as usize + 72;
+            org.first.saturating_sub(seen)..org.first + seen
+        } else if !self.bare && self.memory.side && self.memory.tab == Tab::Thumbs {
+            self.thumb_rows()
+        } else {
+            0..0
+        };
+        shown.chain(linked).filter(|page| *page < self.count()).collect()
+    }
+
     pub fn store_tile(&mut self, key: (usize, usize, Paper), handle: Handle) {
         self.pending.remove(&key);
         self.opened.broken.retain(|page| *page != key.0);
@@ -161,23 +228,31 @@ impl Doc {
         self.tiles.insert(key, handle);
         self.order.retain(|k| *k != key);
         self.order.push_back(key);
-        while self.order.len() > TILE_LIMIT {
-            if let Some(old) = self.order.pop_front() {
-                self.tiles.remove(&old);
+        let shown = self.shown_tiles();
+        let mut total: usize = self.tiles.values().map(bytes).sum();
+        let mut at = 0;
+        while (self.order.len() > TILE_LIMIT || total > TILE_BYTES)
+            && let Some(old) = self.order.get(at).copied()
+        {
+            let stands_in = shown.iter().any(|key| key.0 == old.0 && !self.tiles.contains_key(key));
+            if shown.contains(&old) || stands_in {
+                at += 1;
+                continue;
             }
+            self.order.remove(at);
+            total -= self.tiles.remove(&old).as_ref().map_or(0, bytes);
         }
     }
 
     #[must_use]
-    pub fn missing_tiles(&self) -> Vec<(usize, usize, Paper)> {
+    pub fn shown_tiles(&self) -> Vec<(usize, usize, Paper)> {
         let step = Self::step_for(self.zoom(), self.dpr);
         let paper = self.memory.paper;
-        self.visible()
-            .into_iter()
-            .map(|p| (p, step, paper))
-            .filter(|key| {
-                !self.tiles.contains_key(key) && !self.pending.contains(key) && !self.failed.contains(&(key.0, key.1))
-            })
-            .collect()
+        self.visible().into_iter().map(|p| (p, step, paper)).collect()
+    }
+
+    #[must_use]
+    pub fn lacks(&self, key: &(usize, usize, Paper)) -> bool {
+        !self.tiles.contains_key(key) && !self.pending.contains(key) && !self.failed.contains(&(key.0, key.1))
     }
 }

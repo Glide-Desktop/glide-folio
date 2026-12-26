@@ -6,6 +6,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use super::geometry::{geometry, inherited};
 use super::notes::{annotations_of, write_notes};
 use super::{WriteError, now, reals, update};
+use crate::doc::pdf::structure::{resolve, string};
 use crate::doc::pdf::{self, SIGNATURE_STAMP, encode};
 use crate::doc::{Note, Rect};
 
@@ -25,6 +26,11 @@ pub fn fill(
             write_notes(doc, notes);
         }
         let (form, named) = named_fields(doc);
+        if values.iter().any(|(name, value)| {
+            !matches!(value.as_str(), "" | "false") && !named.iter().any(|(_, known)| known == name)
+        }) {
+            return Err(WriteError::Unreadable);
+        }
         if set_values(doc, &named, values) {
             let set_need = |dict: &mut Dictionary| dict.set("NeedAppearances", Object::Boolean(true));
             match form {
@@ -62,7 +68,7 @@ pub(super) fn named_fields(doc: &Document) -> (Option<ObjectId>, Vec<(ObjectId, 
             .cloned(),
     };
     let mut stack: Vec<(ObjectId, String)> = root_fields
-        .and_then(|f| f.as_array().ok().cloned())
+        .and_then(|f| resolve(doc, &f).as_array().ok().cloned())
         .unwrap_or_default()
         .iter()
         .filter_map(|f| f.as_reference().ok())
@@ -78,10 +84,7 @@ pub(super) fn named_fields(doc: &Document) -> (Option<ObjectId>, Vec<(ObjectId, 
         let Ok(dict) = doc.get_dictionary(id) else {
             continue;
         };
-        let part = match dict.get(b"T") {
-            Ok(Object::String(bytes, _)) => pdf::decode(bytes),
-            _ => String::new(),
-        };
+        let part = string(doc, dict, b"T");
         let name = if prefix.is_empty() {
             part.clone()
         } else if part.is_empty() {
@@ -89,12 +92,7 @@ pub(super) fn named_fields(doc: &Document) -> (Option<ObjectId>, Vec<(ObjectId, 
         } else {
             format!("{prefix}.{part}")
         };
-        let kids: Vec<ObjectId> = dict
-            .get(b"Kids")
-            .ok()
-            .and_then(|k| k.as_array().ok())
-            .map(|k| k.iter().filter_map(|k| k.as_reference().ok()).collect())
-            .unwrap_or_default();
+        let kids = kids_of(doc, dict);
         let has_named_kids = kids.iter().any(|k| doc.get_dictionary(*k).is_ok_and(|d| d.has(b"T")));
         if has_named_kids {
             stack.extend(kids.into_iter().map(|k| (k, name.clone())));
@@ -103,6 +101,13 @@ pub(super) fn named_fields(doc: &Document) -> (Option<ObjectId>, Vec<(ObjectId, 
         }
     }
     (form, named)
+}
+
+fn kids_of(doc: &Document, dict: &Dictionary) -> Vec<ObjectId> {
+    dict.get(b"Kids")
+        .and_then(|kids| resolve(doc, kids).as_array())
+        .map(|kids| kids.iter().filter_map(|kid| kid.as_reference().ok()).collect())
+        .unwrap_or_default()
 }
 
 fn on_states(doc: &Document, widget: ObjectId) -> Vec<Vec<u8>> {
@@ -160,14 +165,9 @@ pub(super) fn set_values(doc: &mut Document, named: &[(ObjectId, String)], value
         };
         let kind = inherited(doc, id, b"FT").and_then(|f| f.as_name().ok()).map(<[u8]>::to_vec);
         let flags = inherited(doc, id, b"Ff").and_then(|f| f.as_i64().ok()).unwrap_or(0);
-        let current = doc.get_dictionary(id).ok().and_then(|d| d.get(b"V").ok()).cloned();
-        let kids: Vec<ObjectId> = doc
-            .get_dictionary(id)
-            .ok()
-            .and_then(|d| d.get(b"Kids").ok())
-            .and_then(|k| k.as_array().ok())
-            .map(|k| k.iter().filter_map(|k| k.as_reference().ok()).collect())
-            .unwrap_or_default();
+        let current =
+            doc.get_dictionary(id).ok().and_then(|d| d.get(b"V").ok()).map(|value| resolve(doc, value).clone());
+        let kids = doc.get_dictionary(id).map(|dict| kids_of(doc, dict)).unwrap_or_default();
         if kind.as_deref() == Some(b"Btn") {
             let widgets = if kids.is_empty() { vec![id] } else { kids };
             let Some((state, states)) = button_states(doc, &widgets, flags & (1 << 15) != 0, value) else {

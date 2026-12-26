@@ -84,7 +84,7 @@ pub fn view<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
         };
         ui::glass(column![ui::text(app.t(Key::Next), TextStyle::CAP).color(GLASS_INK), face].spacing(6)).padding(8)
     });
-    let recent = doc.present.as_ref().is_some_and(|p| app.now.saturating_duration_since(p.moved).as_secs() < 2);
+    let recent = doc.present.as_ref().is_some_and(|p| p.chrome(app.now));
     let mut layers: Vec<Element<'a, Message>> = vec![container(slide).center(Fill).into()];
     if recent {
         layers.push(
@@ -108,7 +108,7 @@ pub fn view<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {
         .width(Fill)
         .height(Fill)
         .style(|_| glide_sdk::glide_iced::style::rounded(Color::from_rgb8(15, 14, 17), 0.0));
-    mouse_area(stage).on_press(Message::Show(Show::Slide(1))).into()
+    mouse_area(stage).on_press(Message::Show(Show::Slide(1))).on_move(|_| Message::Show(Show::Moved)).into()
 }
 
 pub fn bare<'a>(app: &'a App, doc: &'a Doc) -> Element<'a, Message> {

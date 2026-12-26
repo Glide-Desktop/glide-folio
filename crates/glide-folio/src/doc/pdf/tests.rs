@@ -94,3 +94,50 @@ fn strings_decode_from_utf16_and_dates_read() {
     assert_eq!(decode(b"plain"), "plain");
     assert_eq!(date("D:20261106104200+02'00'"), "2026-11-06T10:42");
 }
+
+#[test]
+fn links_with_named_destinations_find_their_page() {
+    let mut doc = Document::load_mem(&sample(3)).unwrap();
+    let pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
+    let dest = doc.add_object(dictionary! { "D" => vec![pages[2].into(), "Fit".into()] });
+    let leaf = doc.add_object(dictionary! {
+        "Names" => vec![Object::string_literal("section.1"), dest.into()],
+    });
+    let tree = doc.new_object_id();
+    doc.objects.insert(tree, Object::Dictionary(dictionary! { "Kids" => vec![leaf.into(), tree.into()] }));
+    let old = dictionary! { "chap2" => vec![pages[1].into(), "Fit".into()] };
+    let catalog = doc.catalog_mut().unwrap();
+    catalog.set("Names", dictionary! { "Dests" => tree });
+    catalog.set("Dests", old);
+    let rect = || Object::from(vec![72.into(), 690.into(), 300.into(), 730.into()]);
+    let action = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Link", "Rect" => rect(),
+        "A" => dictionary! { "S" => "GoTo", "D" => Object::string_literal("section.1") },
+    });
+    let named = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Link", "Rect" => rect(), "Dest" => "chap2",
+    });
+    let lost = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Link", "Rect" => rect(), "Dest" => "nowhere",
+    });
+    doc.get_dictionary_mut(pages[0]).unwrap().set("Annots", vec![action.into(), named.into(), lost.into()]);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let mut engine = PdfEngine::from_bytes(bytes, None, Format::Pdf, None).expect("opens");
+    let targets: Vec<Target> = engine.links(0).into_iter().map(|link| link.target).collect();
+    assert_eq!(targets, [Target::Page(2), Target::Page(1)]);
+}
+
+#[test]
+fn a_kept_document_draws_the_same_pages_with_its_shared_caches() {
+    let open = || PdfEngine::from_bytes(sample(3), None, Format::Pdf, None).expect("opens");
+    let (mut fresh, mut kept) = (open(), KeptPdf::new(open()));
+    for (page, scale) in [(0, 0.5), (0, 1.0), (1, 0.7), (2, 2.0), (1, 0.7), (0, 0.5)] {
+        assert_eq!(kept.render(page, scale), fresh.render(page, scale));
+        assert_eq!(kept.text(page), fresh.text(page));
+    }
+    assert_eq!(kept.render(9, 1.0), None);
+    kept.caches.pages = CACHED_PAGES;
+    assert_eq!(kept.text(0).plain(), "Workspaces page 1");
+    assert_eq!(kept.caches.pages, 1);
+}

@@ -1,5 +1,5 @@
 mod fields;
-mod structure;
+pub(crate) mod structure;
 #[cfg(test)]
 pub mod tests;
 
@@ -96,45 +96,42 @@ impl PdfEngine {
     }
 }
 
-impl Engine for PdfEngine {
-    fn opened(&self) -> &Opened {
-        &self.opened
-    }
-
-    fn render(&mut self, page: usize, scale: f32) -> Option<image::RgbaImage> {
+impl PdfEngine {
+    fn draw<'a>(
+        &'a self, page: usize, scale: f32, cache: &RenderCache<'a>,
+    ) -> std::thread::Result<Option<image::RgbaImage>> {
         let pages = self.pdf.pages();
-        let page = pages.get(page)?;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let cache = RenderCache::new();
+        let Some(page) = pages.get(page) else {
+            return Ok(None);
+        };
+        catch_unwind(AssertUnwindSafe(|| {
             let pixmap = render(
                 page,
-                &cache,
+                cache,
                 &InterpreterSettings::default(),
                 &RenderSettings::default(),
                 &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
             );
             let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
             image::RgbaImage::from_raw(w, h, pixmap.data_as_u8_slice().to_vec())
-        }));
-        result.ok().flatten()
+        }))
     }
 
-    fn text(&mut self, index: usize) -> PageText {
+    fn read<'a>(&'a self, index: usize, cache: &InterpreterCache<'a>) -> std::thread::Result<PageText> {
         let pages = self.pdf.pages();
         let Some(page) = pages.get(index) else {
-            return PageText::default();
+            return Ok(PageText::default());
         };
         let transform = self.transforms.get(index).copied().unwrap_or(Affine::IDENTITY);
         let crop = page.intersected_crop_box();
         let (w, h) = page.base_dimensions();
         let upright = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, f64::from(h)]) * Affine::translate((-crop.x0, -crop.y0));
         let rotation = transform * upright.inverse();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let cache = InterpreterCache::new();
+        catch_unwind(AssertUnwindSafe(|| {
             let mut context = Context::new(
                 upright,
                 hayro::kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h)),
-                &cache,
+                cache,
                 page.xref(),
                 InterpreterSettings::default(),
             );
@@ -150,12 +147,79 @@ impl Engine for PdfEngine {
                 }
             }
             found
-        }));
-        result.unwrap_or_default()
+        }))
+    }
+}
+
+impl Engine for PdfEngine {
+    fn opened(&self) -> &Opened {
+        &self.opened
+    }
+
+    fn render(&mut self, page: usize, scale: f32) -> Option<image::RgbaImage> {
+        self.draw(page, scale, &RenderCache::new()).ok().flatten()
+    }
+
+    fn text(&mut self, page: usize) -> PageText {
+        self.read(page, &InterpreterCache::new()).unwrap_or_default()
     }
 
     fn links(&mut self, page: usize) -> Vec<Link> {
         self.links.get(page).cloned().unwrap_or_default()
+    }
+}
+
+const CACHED_PAGES: u32 = 100;
+
+#[derive(Default)]
+struct Caches {
+    render: RenderCache<'static>,
+    text: InterpreterCache<'static>,
+    pages: u32,
+}
+
+pub struct KeptPdf {
+    engine: &'static PdfEngine,
+    caches: Caches,
+}
+
+impl KeptPdf {
+    #[must_use]
+    pub fn new(engine: PdfEngine) -> Self {
+        Self { engine: Box::leak(Box::new(engine)), caches: Caches::default() }
+    }
+
+    fn turn(&mut self) {
+        if self.caches.pages >= CACHED_PAGES {
+            self.caches = Caches::default();
+        }
+        self.caches.pages += 1;
+    }
+}
+
+impl Engine for KeptPdf {
+    fn opened(&self) -> &Opened {
+        &self.engine.opened
+    }
+
+    fn render(&mut self, page: usize, scale: f32) -> Option<image::RgbaImage> {
+        self.turn();
+        self.engine.draw(page, scale, &self.caches.render).unwrap_or_else(|_| {
+            self.caches = Caches::default();
+            None
+        })
+    }
+
+    fn text(&mut self, page: usize) -> PageText {
+        self.turn();
+        self.engine.read(page, &self.caches.text).unwrap_or_else(|_| {
+            self.caches = Caches::default();
+            PageText::default()
+        })
+    }
+
+    fn links(&mut self, page: usize) -> Vec<Link> {
+        self.engine.links.get(page).cloned().unwrap_or_default()
     }
 }
 

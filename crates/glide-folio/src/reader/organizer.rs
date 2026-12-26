@@ -18,6 +18,7 @@ pub struct Organizer {
     pub selected: BTreeSet<usize>,
     pub anchor: Option<usize>,
     pub extra: HashMap<(PathBuf, usize), Handle>,
+    pub first: usize,
 }
 
 impl Organizer {

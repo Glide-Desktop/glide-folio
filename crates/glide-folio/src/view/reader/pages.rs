@@ -315,7 +315,7 @@ pub(super) fn reflow(doc: &Doc) -> Element<'_, Message> {
             },
             _ => TextStyle { size_px: size, line_height_px: size * 1.6, ..TextStyle::BODY },
         };
-        let mut words = ui::text(block.text.clone(), style).color(page.ink);
+        let mut words = ui::text(block.text.as_str(), style).color(page.ink);
         if matches!(block.kind, crate::doc::epub::Kind::Quote) {
             words = words.color(Color { a: 0.8, ..page.ink });
         }

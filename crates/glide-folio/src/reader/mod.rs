@@ -1,4 +1,4 @@
-mod layout;
+pub(crate) mod layout;
 mod notes;
 mod organizer;
 mod signature;
@@ -6,6 +6,7 @@ mod signature;
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -15,7 +16,7 @@ use iced::widget::image::Handle;
 pub use self::organizer::{OrgPage, Organizer};
 pub use self::signature::{FREE_SIGNATURE_WIDTH, Signing, Stamp, fit_strokes, free_rect};
 use crate::doc::text::Hit;
-use crate::doc::{Field, FieldKind, Format, Hue, Link, Mark, Note, Opened, PageText, Rect};
+use crate::doc::{Field, FieldKind, Format, Heading, Hue, Link, Mark, Note, Opened, PageText, Rect};
 use crate::store::{Layout, Memory, Paper, Zoom};
 use crate::worker::Session;
 
@@ -24,7 +25,11 @@ pub const GAP: f32 = 16.0;
 pub const STEPS: [f32; 11] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0];
 pub const ZOOM_LEVELS: [u16; 8] = [50, 75, 100, 125, 150, 200, 300, 400];
 pub const TILE_LIMIT: usize = 18;
+pub const TILE_BYTES: usize = 200_000_000;
 pub const THUMB_SCALE_WIDTH: f32 = 192.0;
+pub const HIT_ROW: f32 = 51.0;
+pub const HIT_GAP: f32 = 1.0;
+const HIT_TITLE: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tool {
@@ -62,10 +67,13 @@ pub struct Find {
     pub whole: bool,
     pub scope: Scope,
     pub hits: Vec<Hit>,
+    pub sections: Vec<(usize, String)>,
     pub current: usize,
     pub scanned: usize,
     pub generation: u64,
     pub open: bool,
+    pub scroll: f32,
+    pub tall: f32,
 }
 
 impl Find {
@@ -77,12 +85,64 @@ impl Find {
             whole: false,
             scope: Scope::Text,
             hits: Vec::new(),
+            sections: Vec::new(),
             current: 0,
             scanned: 0,
             generation: 0,
             open: true,
+            scroll: 0.0,
+            tall: 0.0,
         }
     }
+
+    pub fn clear(&mut self) {
+        self.hits.clear();
+        self.sections.clear();
+        self.current = 0;
+        self.scanned = 0;
+        self.scroll = 0.0;
+        self.tall = 0.0;
+    }
+
+    pub fn add(&mut self, page: usize, hits: impl IntoIterator<Item = Hit>, outline: &[Heading]) {
+        let first = self.hits.len();
+        self.hits.extend(hits);
+        if self.hits.len() == first {
+            return;
+        }
+        let title = chapter(outline, page);
+        if self.sections.last().is_none_or(|(_, last)| *last != title) {
+            self.sections.push((first, title));
+        }
+    }
+
+    #[must_use]
+    pub fn rows(&self, height: f32) -> Range<usize> {
+        let least = self.hits.len() as f32 * (HIT_ROW + HIT_GAP) + self.sections.len() as f32 * (HIT_TITLE + HIT_GAP);
+        let wrapped = (self.tall - least).max(0.0);
+        let from = self.scroll - wrapped - height;
+        let to = self.scroll + 2.0 * height;
+        let row_at = |y: f32| {
+            let mut low = 0;
+            let mut high = self.hits.len();
+            while low < high {
+                let middle = usize::midpoint(low, high);
+                let titles = self.sections.partition_point(|(first, _)| *first <= middle);
+                let top = middle as f32 * (HIT_ROW + HIT_GAP) + titles as f32 * (HIT_TITLE + HIT_GAP);
+                if top < y { low = middle + 1 } else { high = middle }
+            }
+            low
+        };
+        row_at(from)..row_at(to)
+    }
+}
+
+#[must_use]
+pub fn chapter(outline: &[Heading], page: usize) -> String {
+    outline
+        .iter()
+        .rfind(|h| h.level == 0 && h.page.is_some_and(|p| p <= page))
+        .map_or_else(|| (page + 1).to_string(), |h| h.title.clone())
 }
 
 impl Default for Find {
@@ -110,6 +170,20 @@ pub struct Present {
     pub moved: Instant,
 }
 
+impl Present {
+    #[must_use]
+    pub fn chrome(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.moved).as_secs() < 2
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Wanted {
+    pub tiles: Vec<(usize, usize, Paper)>,
+    pub texts: Vec<usize>,
+    pub thumbs: Vec<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ocr {
     Hidden,
@@ -131,6 +205,7 @@ pub struct Doc {
     pub order: VecDeque<(usize, usize, Paper)>,
     pub pending: HashSet<(usize, usize, Paper)>,
     pub failed: HashSet<(usize, usize)>,
+    pub wanted: Arc<Mutex<Wanted>>,
     pub thumbs: HashMap<usize, Handle>,
     pub thumbs_pending: HashSet<usize>,
     pub texts: HashMap<usize, PageText>,
@@ -152,6 +227,8 @@ pub struct Doc {
     pub viewport: iced::Size,
     pub scroll: f32,
     pub scroll_x: f32,
+    pub asked: Option<(f32, Instant)>,
+    pub thumbs_scroll: f32,
     pub overflows: Option<usize>,
     pub nudged: Option<usize>,
     pub organizer: Option<Organizer>,
@@ -210,6 +287,7 @@ impl Doc {
             order: VecDeque::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
+            wanted: Arc::default(),
             thumbs: HashMap::new(),
             thumbs_pending: HashSet::new(),
             texts: HashMap::new(),
@@ -231,6 +309,8 @@ impl Doc {
             viewport: iced::Size::new(1000.0, 680.0),
             scroll: 0.0,
             scroll_x: 0.0,
+            asked: None,
+            thumbs_scroll: 0.0,
             overflows: None,
             nudged: None,
             organizer: None,
@@ -268,12 +348,12 @@ impl Doc {
         if self.present.is_some() {
             return;
         }
-        self.memory.layout = layout;
         if self.bare {
+            self.memory.layout = Layout::Single;
             self.memory.zoom = Zoom::FitPage;
-            self.restore = Some((layout, zoom));
             return;
         }
+        self.memory.layout = layout;
         self.memory.zoom = zoom;
         self.restore = None;
     }
